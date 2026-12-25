@@ -69,20 +69,36 @@ class BangumiService {
           .toList();
       return {'items': _mapItems(list)};
     }
-    // tag 模式对齐宿主 getBangumiList：随机 rank 起点 + tag 过滤
+    // tag 模式：镜像端点不要求签名，优先使用；失败则退回 next 搜索。
+    try {
+      final query = <String, String>{
+        'tag': tag,
+        'limit': '$limit',
+        'offset': '$offset',
+      };
+      final data = await _getJson(
+          '$_mirrorDomain/kazumi/v1/popular/subjects'
+          '?${Uri(queryParameters: query).query}');
+      final list = data is List ? data : (data['data'] as List? ?? []);
+      return {'items': _mapItems(list)};
+    } catch (e) {
+      logWarn('BangumiService: mirror popular(tag) failed, falling back to next',
+          e);
+    }
+    // next 搜索：随机 rank 起点 + tags 过滤（对齐宿主 getBangumiList）
     final rank = _random.nextInt(8000) + 1;
     final body = jsonEncode({
       'keyword': '',
       'sort': 'rank',
       'filter': {
         'type': [2],
-        'tag': [tag],
+        'tags': [tag],
         'rank': ['>$rank', '<=99999'],
         'nsfw': false,
       },
     });
     final data = await _postJson(
-        '$_v0Base/v0/search/subjects?limit=$limit&offset=0', body);
+        '$_nextBase/p1/search/subjects?limit=$limit&offset=$offset', body);
     return {'items': _mapItems(data['data'] as List? ?? [])};
   }
 
@@ -114,7 +130,8 @@ class BangumiService {
     final start = DateTime(startYear, startMonth, 1);
     final end = DateTime(year, (seasonIndex + 1) * 3, 1);
 
-    if (useMirror) {
+    // 镜像端点（公开，不要求签名）优先；失败时退回官方 v0 搜索。
+    try {
       final query = Uri(queryParameters: {
         'start': start.toString(),
         'end': end.toString(),
@@ -130,6 +147,10 @@ class BangumiService {
         days.add(_mapItems(dayList));
       }
       return {'season': season, 'days': days};
+    } catch (e) {
+      logWarn(
+          'BangumiService: mirror calendar season failed, falling back to v0',
+          e);
     }
 
     // 官方：4 轮 × 20 条 rank 搜索，按 airWeekday 分桶
@@ -161,7 +182,7 @@ class BangumiService {
   }
 
   /// GET /api/bangumi/search → {items}
-  /// POST /v0/search/subjects（对齐上游 BangumiApi.buildBangumiSearchParams）。
+  /// 走 next 的 `/p1/search/subjects`（本部署网络访问 v0 搜索不稳定）。
   /// [keyword] 可为空（只按条件查找）；[tags] 为 AND；[airDate] 为
   /// `[start, end)`；[rank]/[score] 为闭区间；[weekdays] 1..7。
   Future<Map<String, dynamic>> search(
@@ -178,30 +199,90 @@ class BangumiService {
           if (min != null) '>=${f(min)}',
           if (max != null) '<=${f(max)}',
         ];
-    final hasRank = rank != null && (rank[0] != null || rank[1] != null);
+    final rankMin = rank != null ? rank[0] : null;
+    final rankMax = rank != null ? rank[1] : null;
+    final hasRank = rankMin != null || rankMax != null;
+    final scoreMin = score != null ? score[0] : null;
+    final scoreMax = score != null ? score[1] : null;
+    final hasScore = scoreMin != null || scoreMax != null;
+
     final filter = <String, dynamic>{
       'type': [2],
-      'tag': tags,
+      'tags': tags,
       'rank': hasRank
-          ? numFilter(rank[0], rank[1], (v) => '${v.round()}')
+          ? numFilter(rankMin, rankMax, (v) => '${v.round()}')
           : (sort == 'rank' ? ['>0', '<=99999'] : ['>=0', '<=99999']),
       'nsfw': false,
     };
-    if (airDate != null && airDate.length == 2) {
-      filter['air_date'] = ['>=${airDate[0]}', '<${airDate[1]}'];
+    // next 的 rating 过滤只接受整数且上限 < 10；先按整数放宽，返回后精确过滤。
+    if (hasScore) {
+      final rating = <String>[];
+      if (scoreMin != null) rating.add('>=${scoreMin.ceil()}');
+      if (scoreMax != null && scoreMax < 10) {
+        rating.add('<=${scoreMax.floor()}');
+      }
+      if (rating.isNotEmpty) filter['rating'] = rating;
     }
-    if (score != null && (score[0] != null || score[1] != null)) {
-      filter['rating'] =
-          numFilter(score[0], score[1], (v) => v.toStringAsFixed(1));
+    final body =
+        jsonEncode({'keyword': keyword, 'sort': sort, 'filter': filter});
+    List<Map<String, dynamic>> items;
+    var rawCount = 0;
+    try {
+      final data = await _postJson(
+          '$_nextBase/p1/search/subjects?limit=20&offset=$offset', body);
+      final raw = data['data'] as List? ?? [];
+      rawCount = raw.length;
+      items = _mapItems(raw);
+    } catch (e) {
+      logWarn('BangumiService: next search failed, falling back to v0', e);
+      final v0Filter = <String, dynamic>{
+        'type': [2],
+        'tag': tags,
+        'rank': hasRank
+            ? numFilter(rankMin, rankMax, (v) => '${v.round()}')
+            : (sort == 'rank' ? ['>0', '<=99999'] : ['>=0', '<=99999']),
+        'nsfw': false,
+      };
+      if (airDate != null && airDate.length == 2) {
+        v0Filter['air_date'] = ['>=${airDate[0]}', '<${airDate[1]}'];
+      }
+      if (hasScore) {
+        v0Filter['rating'] =
+            numFilter(scoreMin, scoreMax, (v) => v.toStringAsFixed(1));
+      }
+      if (weekdays.isNotEmpty) {
+        v0Filter['air_weekday'] = weekdays.toSet().toList()..sort();
+      }
+      final v0Body =
+          jsonEncode({'keyword': keyword, 'sort': sort, 'filter': v0Filter});
+      final data = await _postJson(
+          '$_v0Base/v0/search/subjects?limit=20&offset=$offset', v0Body);
+      final raw = data['data'] as List? ?? [];
+      rawCount = raw.length;
+      items = _mapItems(raw);
+    }
+    // next 不支持 date / weekday 过滤，且 rating 仅支持整数：返回后做精确过滤。
+    if (hasScore) {
+      items = items.where((it) {
+        final s = (it['ratingScore'] as num?)?.toDouble() ?? 0;
+        if (scoreMin != null && s < scoreMin) return false;
+        if (scoreMax != null && s > scoreMax) return false;
+        return true;
+      }).toList();
+    }
+    if (airDate != null && airDate.length == 2) {
+      items = items.where((it) {
+        final d = (it['airDate'] as String?) ?? '';
+        return d.isNotEmpty &&
+            d.compareTo(airDate[0]) >= 0 &&
+            d.compareTo(airDate[1]) < 0;
+      }).toList();
     }
     if (weekdays.isNotEmpty) {
-      filter['air_weekday'] = weekdays.toSet().toList()..sort();
+      final set = weekdays.toSet();
+      items = items.where((it) => set.contains(it['airWeekday'])).toList();
     }
-    final body = jsonEncode({'keyword': keyword, 'sort': sort, 'filter': filter});
-    final data = await _postJson(
-        '$_v0Base/v0/search/subjects?limit=20&offset=$offset', body);
-    final raw = data['data'] as List? ?? [];
-    return {'items': _mapItems(raw), 'rawCount': raw.length};
+    return {'items': items, 'rawCount': rawCount};
   }
 
   /// GET `/api/bangumi/<id>` → BangumiItemJson
@@ -212,23 +293,26 @@ class BangumiService {
 
   /// GET `/api/bangumi/<id>`/characters → {characters}
   Future<Map<String, dynamic>> characters(int id) async {
-    final data = await _getJson('$_v0Base/v0/subjects/$id/characters',
-        expectList: true) as List;
+    final data = await _getJson('$_nextBase/p1/subjects/$id/characters');
     const relationOrder = {'主角': 1, '配角': 2, '客串': 3};
-    final mapped = data.whereType<Map>().map((c) {
+    const roleNames = {1: '主角', 2: '配角', 3: '客串'};
+    final mapped = (data['data'] as List? ?? []).whereType<Map>().map((entry) {
+      final c = entry['character'] as Map? ?? entry;
       final images = c['images'] as Map? ?? {};
-      final actors = (c['actors'] as List? ?? []).whereType<Map>().map((a) {
-        final aImages = a['images'] as Map? ?? {};
+      final actors = (entry['casts'] as List? ?? []).whereType<Map>().map((cast) {
+        final person = cast['person'] as Map? ?? cast;
+        final pImages = person['images'] as Map? ?? {};
         return {
-          'id': a['id'],
-          'name': a['name'] ?? '',
-          'image': aImages['medium'] ?? '',
+          'id': person['id'],
+          'name': person['name'] ?? '',
+          'image': pImages['medium'] ?? '',
         };
       }).toList();
+      final role = (c['role'] as num?)?.toInt();
       return {
         'id': c['id'],
         'name': c['name'] ?? '',
-        'relation': c['relation'] ?? '',
+        'relation': roleNames[role] ?? '',
         'image': (images['large'] ?? images['medium'] ?? '') as String,
         'actors': actors,
       };
@@ -241,35 +325,46 @@ class BangumiService {
   /// GET `/api/bangumi/<id>`/relations → {items: [{relation, bangumi}]}
   /// 只保留动画条目（type == 2），对齐上游 bangumi_relation.dart 的过滤。
   Future<Map<String, dynamic>> relations(int id) async {
-    final data = await _getJson('$_v0Base/v0/subjects/$id/subjects',
-        expectList: true) as List;
-    final items = data
-        .whereType<Map>()
-        .where((r) => (r['type'] as num?)?.toInt() == 2)
-        .map((r) => {
-              'relation': (r['relation'] ?? '').toString().trim().isEmpty
-                  ? '关联'
-                  : r['relation'],
-              'bangumi': _mapItem(r),
-            })
-        .toList();
+    final data = await _getJson('$_nextBase/p1/subjects/$id/relations');
+    final items = <Map<String, dynamic>>[];
+    for (final entry in (data['data'] as List? ?? []).whereType<Map>()) {
+      final subject = entry['subject'] as Map? ?? entry;
+      if ((subject['type'] as num?)?.toInt() != 2) continue;
+      final rel = entry['relation'];
+      var relation = '';
+      if (rel is Map) {
+        relation = (rel['cn'] ?? rel['en'] ?? '').toString().trim();
+      } else if (rel != null) {
+        relation = rel.toString().trim();
+      }
+      items.add({
+        'relation': relation.isEmpty ? '关联' : relation,
+        'bangumi': _mapItem(subject),
+      });
+    }
     return {'items': items};
   }
 
   /// GET `/api/bangumi/character/<id>` → 角色资料（infobox 拍平成 key/value）
   Future<Map<String, dynamic>> character(int id) async {
-    final data = await _getJson('$_v0Base/v0/characters/$id') as Map;
+    final data = await _getJson('$_nextBase/p1/characters/$id') as Map;
     final images = data['images'] as Map? ?? {};
     final infobox = (data['infobox'] as List? ?? []).whereType<Map>().map((f) {
-      final v = f['value'];
+      // next 的 infobox 用 values 数组；v0 用 value。两者都兼容。
+      final v = f['values'] ?? f['value'];
       final text = v is List
-          ? v.whereType<Map>().map((e) => e['v'] ?? '').join(' / ')
+          ? v
+              .whereType<Map>()
+              .map((e) => (e['v'] ?? '').toString())
+              .where((s) => s.isNotEmpty)
+              .join(' / ')
           : (v ?? '').toString();
       return {'key': (f['key'] ?? '').toString(), 'value': text};
-    }).where((f) => f['value']!.isNotEmpty).toList();
+    }).where((f) => (f['value'] as String).isNotEmpty).toList();
     return {
       'id': data['id'],
       'name': data['name'] ?? '',
+      'nameCn': data['nameCN'] ?? '',
       'summary': data['summary'] ?? '',
       'image': (images['large'] ?? images['medium'] ?? '') as String,
       'infobox': infobox,
@@ -326,32 +421,30 @@ class BangumiService {
 
   /// GET `/api/bangumi/<id>`/episodes → {items}
   Future<Map<String, dynamic>> episodes(int id) async {
-    final items = <Map<String, dynamic>>[];
-    var offset = 0;
-    int? total;
-    do {
-      final data = await _getJson(
-          '$_v0Base/v0/episodes?subject_id=$id&offset=$offset&limit=100');
-      total ??= (data['total'] as num?)?.toInt();
-      final page = data['data'] as List? ?? [];
-      if (page.isEmpty) break;
-      for (final raw in page.whereType<Map>()) {
-        items.add(_mapEpisode(raw));
-      }
-      offset += page.length;
-    } while (total == null || offset < total);
+    final data = await _getJson('$_nextBase/p1/subjects/$id/episodes');
+    final items = (data['data'] as List? ?? [])
+        .whereType<Map>()
+        .map(_mapEpisode)
+        .toList();
     return {'items': items};
   }
 
   /// GET `/api/bangumi/<id>`/episode-comments?episode → {episode, items}
   Future<Map<String, dynamic>> episodeComments(int id, int episode) async {
-    final epData = await _getJson(
-        '$_v0Base/v0/episodes?subject_id=$id&offset=${episode - 1}&limit=1');
-    final page = epData['data'] as List? ?? [];
-    if (page.isEmpty || page.first is! Map) {
+    final epData = await _getJson('$_nextBase/p1/subjects/$id/episodes');
+    final page = (epData['data'] as List? ?? []).whereType<Map>().toList();
+    Map? raw;
+    for (final e in page) {
+      if ((e['sort'] as num?)?.toInt() == episode) {
+        raw = e;
+        break;
+      }
+    }
+    raw ??= (episode >= 1 && episode <= page.length) ? page[episode - 1] : null;
+    if (raw == null) {
       return {'episode': null, 'items': const []};
     }
-    final epInfo = _mapEpisode(page.first as Map);
+    final epInfo = _mapEpisode(raw);
     final epId = epInfo['id'];
     final data = await _getJson('$_nextBase/p1/episodes/$epId/comments');
     final items = (data as List? ?? []).whereType<Map>().map((c) {
@@ -412,12 +505,27 @@ class BangumiService {
       'votesCount': _resolveVotesCount(rating),
       'images': images,
       'info': raw['info'] ?? '',
-      'tags': (raw['tags'] as List? ?? [])
-          .whereType<Map>()
-          .map((t) => {'name': t['name'] ?? '', 'count': t['count'] ?? 0})
-          .toList(),
+      'tags': _mapTags(raw),
       'alias': _resolveAliases(raw),
     };
+  }
+
+  List<Map<String, dynamic>> _mapTags(Map raw) {
+    final tags = raw['tags'];
+    if (tags is List && tags.isNotEmpty) {
+      return tags
+          .whereType<Map>()
+          .map((t) => {'name': t['name'] ?? '', 'count': t['count'] ?? 0})
+          .toList();
+    }
+    // next 搜索结果的 SlimSubject 只有 metaTags（字符串数组），没有 tags。
+    final metaTags = raw['metaTags'];
+    if (metaTags is List) {
+      return metaTags
+          .map((t) => {'name': t.toString(), 'count': 0})
+          .toList();
+    }
+    return const [];
   }
 
   Map<String, dynamic> _mapEpisode(Map raw) {
@@ -449,6 +557,17 @@ class BangumiService {
       final nested = (airtime['date'] ?? '').toString().trim();
       if (nested.isNotEmpty) return nested;
     }
+    // next 搜索结果的 SlimSubject 没有 date/airtime，从 info 里解析：
+    // "12话 / 2022年10月8日 / ..." 或 "1话 / 2023-08-11 / ..."。
+    final info = (raw['info'] ?? '').toString();
+    final cn = RegExp(r'(\d{4})年(\d{1,2})月(\d{1,2})日').firstMatch(info);
+    if (cn != null) {
+      final month = cn.group(2)!.padLeft(2, '0');
+      final day = cn.group(3)!.padLeft(2, '0');
+      return '${cn.group(1)}-$month-$day';
+    }
+    final iso = RegExp(r'(\d{4}-\d{2}-\d{2})').firstMatch(info);
+    if (iso != null) return iso.group(1)!;
     return '';
   }
 
@@ -493,8 +612,7 @@ class BangumiService {
 
   // ====== HTTP ======
 
-  Future<dynamic> _getJson(String url, {bool expectList = false}) =>
-      _requestJson('GET', url, null);
+  Future<dynamic> _getJson(String url) => _requestJson('GET', url, null);
 
   Future<Map<String, dynamic>> _postJson(String url, String body) async =>
       await _requestJson('POST', url, body) as Map<String, dynamic>;
