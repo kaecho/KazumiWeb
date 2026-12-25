@@ -1522,7 +1522,7 @@ async function renderSearch(params) {
         const fresh = raw.filter((x) => !known.has(x.id));
         S.items = S.items.concat(fresh);
         S.offset += rawCount;
-        S.hasMore = rawCount === SEARCH_PAGE_SIZE;
+        S.hasMore = typeof data.hasMore === "boolean" ? data.hasMore : rawCount === SEARCH_PAGE_SIZE;
         if (fresh.length || !S.hasMore) break;
       }
     } catch (e) {

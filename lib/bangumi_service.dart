@@ -225,14 +225,66 @@ class BangumiService {
     }
     final body =
         jsonEncode({'keyword': keyword, 'sort': sort, 'filter': filter});
-    List<Map<String, dynamic>> items;
-    var rawCount = 0;
+    final needsPostFilter = hasScore ||
+        (airDate != null && airDate.length == 2) ||
+        weekdays.isNotEmpty;
+
+    List<Map<String, dynamic>> applyPostFilter(
+        List<Map<String, dynamic>> list) {
+      var out = list;
+      if (hasScore) {
+        out = out.where((it) {
+          final s = (it['ratingScore'] as num?)?.toDouble() ?? 0;
+          if (scoreMin != null && s < scoreMin) return false;
+          if (scoreMax != null && s > scoreMax) return false;
+          return true;
+        }).toList();
+      }
+      if (airDate != null && airDate.length == 2) {
+        out = out.where((it) {
+          final d = (it['airDate'] as String?) ?? '';
+          return d.isNotEmpty &&
+              d.compareTo(airDate[0]) >= 0 &&
+              d.compareTo(airDate[1]) < 0;
+        }).toList();
+      }
+      if (weekdays.isNotEmpty) {
+        final set = weekdays.toSet();
+        out = out.where((it) => set.contains(it['airWeekday'])).toList();
+      }
+      return out;
+    }
+
     try {
-      final data = await _postJson(
-          '$_nextBase/p1/search/subjects?limit=20&offset=$offset', body);
-      final raw = data['data'] as List? ?? [];
-      rawCount = raw.length;
-      items = _mapItems(raw);
+      // next 不支持 date/weekday 过滤，rating 只接受整数：需要后过滤时多翻几页，
+      // 直到凑够一页或达到上限；返回 hasMore 供前端继续翻页。
+      const pageSize = 20;
+      final maxPages = needsPostFilter ? 8 : 1;
+      final items = <Map<String, dynamic>>[];
+      var consumed = 0;
+      var hasMore = false;
+      int? total;
+      for (var page = 0; page < maxPages; page++) {
+        final data = await _postJson(
+            '$_nextBase/p1/search/subjects?limit=$pageSize'
+            '&offset=${offset + consumed}',
+            body);
+        final raw = data['data'] as List? ?? [];
+        total = (data['total'] as num?)?.toInt() ?? total;
+        consumed += raw.length;
+        items.addAll(applyPostFilter(_mapItems(raw)));
+        if (raw.length < pageSize) {
+          hasMore = false;
+          break;
+        }
+        if (items.length >= pageSize) {
+          hasMore = true;
+          break;
+        }
+        hasMore = true;
+      }
+      if (total != null && offset + consumed >= total) hasMore = false;
+      return {'items': items, 'rawCount': consumed, 'hasMore': hasMore};
     } catch (e) {
       logWarn('BangumiService: next search failed, falling back to v0', e);
       final v0Filter = <String, dynamic>{
@@ -258,31 +310,12 @@ class BangumiService {
       final data = await _postJson(
           '$_v0Base/v0/search/subjects?limit=20&offset=$offset', v0Body);
       final raw = data['data'] as List? ?? [];
-      rawCount = raw.length;
-      items = _mapItems(raw);
+      return {
+        'items': _mapItems(raw),
+        'rawCount': raw.length,
+        'hasMore': raw.length == 20,
+      };
     }
-    // next 不支持 date / weekday 过滤，且 rating 仅支持整数：返回后做精确过滤。
-    if (hasScore) {
-      items = items.where((it) {
-        final s = (it['ratingScore'] as num?)?.toDouble() ?? 0;
-        if (scoreMin != null && s < scoreMin) return false;
-        if (scoreMax != null && s > scoreMax) return false;
-        return true;
-      }).toList();
-    }
-    if (airDate != null && airDate.length == 2) {
-      items = items.where((it) {
-        final d = (it['airDate'] as String?) ?? '';
-        return d.isNotEmpty &&
-            d.compareTo(airDate[0]) >= 0 &&
-            d.compareTo(airDate[1]) < 0;
-      }).toList();
-    }
-    if (weekdays.isNotEmpty) {
-      final set = weekdays.toSet();
-      items = items.where((it) => set.contains(it['airWeekday'])).toList();
-    }
-    return {'items': items, 'rawCount': rawCount};
   }
 
   /// GET `/api/bangumi/<id>` → BangumiItemJson

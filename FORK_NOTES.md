@@ -28,14 +28,14 @@
 
 部署机（新加坡）访问 `api.bgm.tv` 经常超时/504，而 `next.bgm.tv` 和 `api.kazumi.fyi` 的公开端点稳定。`lib/bangumi_service.dart` 做了以下适配：
 
-- 搜索改走 `next.bgm.tv/p1/search/subjects`；标签、排名、评分、排序由 next 过滤，日期/星期/评分小数在返回后做精确过滤（next 搜索不支持这些过滤项）。
+- 搜索改走 `next.bgm.tv/p1/search/subjects`；标签、排名、评分、排序由 next 过滤，日期/星期/评分小数在返回后做精确过滤（next 搜索不支持这些过滤项）。需要后过滤时服务端最多翻 8 页（约 160 条）凑够一页，并通过 `hasMore` 让前端继续翻页。
 - 角色、关联作品、角色详情、分集、分集评论改用 next 对应端点：
   - `/p1/subjects/{id}/characters`、`/p1/subjects/{id}/relations`、`/p1/characters/{id}`
   - `/p1/subjects/{id}/episodes`、`/p1/episodes/{id}/comments`
 - 首页热门标签模式、往季时间表优先走 `api.kazumi.fyi` 的公开端点（不要求签名），失败时再回退官方端点。
 - `_mapItem` 兼容 next 的 `metaTags`、`nameCN`，并从 `info` 解析放送日期；`character` 兼容 next 的 `infobox.values`。
 - 搜索失败时会回退到官方 `api.bgm.tv/v0/search/subjects`（支持完整过滤，但本网络下较慢）。
-- 已知限制：next 搜索的日期/星期过滤只能对当前返回页做后过滤，分页总数仍按未过滤结果计；评分过滤按整数下发后精确过滤。
+- 已知限制：next 搜索的日期/星期/评分小数过滤是在服务端后过滤，分页 offset 以实际消耗的上游条数计；极端过滤条件（如很窄的日期区间）可能一页内匹配很少，需要继续翻页。
 
 ### 4. 手动构建镜像 workflow
 
