@@ -116,8 +116,8 @@ class ApiEndpoints {
   /// 获取弹幕
   static const String dandanAPIComment = "/api/v2/comment/";
 
-  /// 检索弹弹番剧元数据
-  static const String dandanAPISearch = "/api/v2/search/anime";
+  /// 检索弹弹节目（v2，避免 /search/anime 的 25 条结果上限）
+  static const String dandanAPISearchEpisodes = "/api/v2/search/episodes";
 
   /// 获取弹弹番剧元数据
   static const String dandanAPIInfo = "/api/v2/bangumi/";

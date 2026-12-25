@@ -658,6 +658,7 @@ function openDanmakuSourceSheet(opts) {
   let step = 0;           // 0 搜索 1 番剧 2 分集
   let keyword = opts.keyword || "";
   let animes = [];
+  let hasMore = false;
   let anime = null;
   let episodes = [];
   openSheet({ title: "选择弹幕源", compact: true }, (body, close, ctl) => {
@@ -687,6 +688,7 @@ function openDanmakuSourceSheet(opts) {
       try {
         const data = await fetchJson("/api/danmaku/search?keyword=" + encodeURIComponent(kw));
         animes = data.items || [];
+        hasMore = !!data.hasMore;
       } catch (e) {
         content.innerHTML = "";
         content.append(errorState({ title: "弹幕源检索失败", message: e.message, compact: true, onRetry: () => doSearch(kw),
@@ -736,8 +738,11 @@ function openDanmakuSourceSheet(opts) {
         return;
       }
       content.append(splitList(animes.map((a) => splitRow(
-        tile({ title: a.animeTitle, desc: a.typeDescription || (a.episodeCount ? a.episodeCount + " 集" : ""), chevron: true }),
+        tile({ title: a.animeTitle, desc: a.typeDescription || "", chevron: true }),
         { onclick: () => pickAnime(a) })), { tight: true }));
+      if (hasMore) {
+        content.append(el("div", { class: "t-label-large c-variant", style: "padding:12px 4px 0" }, "结果较多，可换更精确的番剧名再搜"));
+      }
     }
     function renderEpisodes() {
       if (!episodes.length) {

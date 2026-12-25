@@ -159,7 +159,7 @@ A: 不建议。服务没有任何认证，任何能访问端口的人都可以�
 
 #### Q: 自行编译后弹幕无法加载？
 
-A: 弹幕功能需要弹弹play开放平台凭证，编译时通过 `--dart-define` 注入（与上游 Kazumi 相同）。缺省时弹幕接口返回 403，其余功能不受影响。
+A: 弹幕功能需要弹弹play开放平台凭证，编译时通过 `--dart-define` 注入（与上游 Kazumi 相同）。缺省时弹幕接口返回 403，其余功能不受影响。本 fork 额外支持运行时环境变量 `DANDANAPI_APPID` / `DANDANAPI_KEY`（以及 `KAZUMI_APPID` / `KAZUMI_KEY`），优先于编译期注入，容器部署时在 compose 环境变量里配置即可。
 
 #### Q: 无头模式为什么仍然需要显示环境？
 
@@ -213,6 +213,8 @@ git diff <old-tag>..<new-tag> -- lib/plugins lib/services/plugin \
 `services/storage/storage.dart`、`utils/constants.dart`、`request/core/network_config.dart`、`webview/video/video_webview_controller.dart`。
 
 `dio` 必须与上游 `pubspec.lock` 锁定同一版本，否则拷贝代码中的 `switch` 会因枚举不穷尽而编译失败。
+
+本 fork 的额外改动见 [`FORK_NOTES.md`](FORK_NOTES.md)：弹幕模块已同步到上游 Kazumi v2.3.9（v2 搜索接口、`hasMore`、`chConvert`），凭证文件支持运行时环境变量注入。
 
 ## 美术资源
 

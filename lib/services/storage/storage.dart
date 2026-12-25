@@ -26,6 +26,7 @@ class SettingsKeys {
   static const bangumiSyncEnable = SettingKey<bool>('bangumiSyncEnable', false);
   static const bangumiAccessToken =
       SettingKey<String>('bangumiAccessToken', '');
+  static const danmakuChConvert = SettingKey<int>('danmakuChConvert', 0);
 
   // companion 自己的设置
   static const serverPort = SettingKey<int>('serverPort', 8333);

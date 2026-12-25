@@ -402,16 +402,18 @@ class KazumiWebServer {
       return _jsonError(400, 'invalid_params', 'keyword is required');
     }
     try {
-      final res = await DanmakuApi.getDanmakuSearchResponse(keyword);
+      // 与上游 v2.3.9 对齐：使用 /api/v2/search/episodes?anime=...&v2=true，
+      // 避免旧 /api/v2/search/anime 的 25 条结果上限。
+      final res = await DanmakuApi.searchAnimes(keyword);
       return _json({
         'items': res.animes
             .map((a) => {
                   'animeId': a.animeId,
                   'animeTitle': a.animeTitle,
                   'typeDescription': a.typeDescription,
-                  'episodeCount': a.episodeCount,
                 })
             .toList(),
+        'hasMore': res.hasMore,
       });
     } catch (e, st) {
       logError('danmaku search failed', e, st);
