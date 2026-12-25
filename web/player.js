@@ -50,6 +50,7 @@ Object.assign(ICONS, {
   videocam_off: '<svg viewBox="0 0 24 24"><path d="M21 6.5l-4 4V7c0-.55-.45-1-1-1H9.82L21 17.18V6.5zM3.27 2 2 3.27 4.73 6H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.21 0 .39-.08.54-.18L19.73 21 21 19.73 3.27 2z"/></svg>',
   photo_library: '<svg viewBox="0 0 24 24"><path d="M22 16V4c0-1.1-.9-2-2-2H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2zm-11-4 2.03 2.71L16 11l4 5H8l3-4zM2 6v14c0 1.1.9 2 2 2h14v-2H4V6H2z"/></svg>',
   auto_awesome: '<svg viewBox="0 0 24 24"><path d="M19 9l1.25-2.75L23 5l-2.75-1.25L19 1l-1.25 2.75L15 5l2.75 1.25L19 9zm-7.5.5L9 4 6.5 9.5 1 12l5.5 2.5L9 20l2.5-5.5L17 12l-5.5-2.5zM19 15l-1.25 2.75L15 19l2.75 1.25L19 23l1.25-2.75L23 19l-2.75-1.25L19 15z"/></svg>',
+  video_library: '<svg viewBox="0 0 24 24"><path d="M4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6zm16-4H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-8 12.5v-9l6 4.5-6 4.5z"/></svg>',
   lock: '<svg viewBox="0 0 24 24"><path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/></svg>',
   lock_open: '<svg viewBox="0 0 24 24"><path d="M12 17c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm6-9h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6h1.9c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm0 12H6V10h12v10z"/></svg>',
 });
@@ -860,6 +861,7 @@ class PlayerPage {
     // 舞台手势 / 滚轮
     this.on(this.stage, "pointerdown", (ev) => this.onStagePointerDown(ev));
     this.on(this.stage, "wheel", (ev) => this.onWheel(ev), { passive: false });
+    this.on(this.stage, "contextmenu", (ev) => ev.preventDefault());
 
     // 进度条
     this.bindProgressEvents();
@@ -1086,7 +1088,12 @@ class PlayerPage {
               this.log("hls", info.type + " / " + info.details);
               if (info.type === Hls.ErrorTypes.NETWORK_ERROR && netRetry < 2) { netRetry++; hls.startLoad(); return; }
               if (info.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetry < 2) { mediaRetry++; hls.recoverMediaError(); return; }
-              finish(reject, new Error("HLS 错误：" + (info.details || info.type)));
+              const msg = "HLS 错误：" + (info.details || info.type);
+              if (settled) {
+                if (!this.destroyed && (seq == null || seq === this.switchSeq)) this.showError("暂时无法播放", "加载失败，请尝试更换其他视频来源（" + msg + "）");
+                return;
+              }
+              finish(reject, new Error(msg));
             });
             hls.on(Hls.Events.MANIFEST_PARSED, () => this.log("hls", "manifest parsed"));
             hls.loadSource(data.playUrl);

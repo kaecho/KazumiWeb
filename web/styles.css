@@ -1124,9 +1124,10 @@ html.player-mode .sheet { max-height: 88dvh; }
   font-family: "MiSans", "MI_Sans_Regular", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Roboto, sans-serif;
   user-select: none; -webkit-user-select: none;
 }
+.kp-root.kp-cursor-hidden, .kp-root.kp-cursor-hidden * { cursor: none !important; }
 .kp-root button { font-family: inherit; }
 .kp-root input, .kp-root textarea, .kp-root .text-field { user-select: text; -webkit-user-select: text; }
-.kp-stage { position: absolute; inset: 0; overflow: hidden; background: #000; touch-action: none; }
+.kp-stage { position: absolute; inset: 0; overflow: hidden; background: #000; touch-action: none; -webkit-touch-callout: none; }
 .kp-video-frame { position: absolute; inset: 0; background: #000; overflow: hidden; }
 .kp-video {
   position: absolute; inset: 0; width: 100%; height: 100%; display: block;
