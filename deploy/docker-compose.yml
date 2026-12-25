@@ -19,6 +19,9 @@ services:
       - KAZUMI_KEY=${KAZUMI_KEY:-}
     volumes:
       - ./data:/data
+      # 可选：把前端静态资源挂进容器，改 web/ 后无需重建镜像。
+      # 需要把仓库的 web/ 目录放到 compose 同级的 ./web，或改成 ../web。
+      # - ./web:/app/web:ro
     healthcheck:
       test: ["CMD", "curl", "-fs", "http://127.0.0.1:8333/api/about"]
       interval: 30s

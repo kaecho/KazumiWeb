@@ -45,5 +45,7 @@ docker-compose ps
 - `kazumi-web` 只把 8333 绑在 `127.0.0.1`；公网只能经 Cloudflare Tunnel 访问。
 - `cloudflared` 使用 host 网络，回源到 `http://127.0.0.1:8333`。
 - 更新代码后只需重建 `kazumiweb:local`、重新 `docker load` 并 `docker-compose up -d --force-recreate kazumi-web`。
+- 只更新前端：把仓库 `web/` 放到 `/opt/kazumiweb/web`，在 compose 的 `kazumi-web.volumes` 增加 `./web:/app/web:ro`（见 `docker-compose.yml` 注释），然后 recreate；`player.js` / `app.js` / `styles.css` 为 `no-cache`，刷新浏览器即可。
 - 凭证（`DANDANAPI_*` / `KAZUMI_*`）在 `.env` 中，更新后重启 `kazumi-web` 即可，无需重建镜像。
+- `/play` 播放页已按 Kazumi 官方 App 播放页 1:1 复刻（自绘控制层/弹幕/选集侧栏/评论/手势/快捷键）；Web 内核为 HTML5 video + hls.js，限制见 `FORK_NOTES.md` §5。
 - 详细改动与排错见根目录 `FORK_NOTES.md`。

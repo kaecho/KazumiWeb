@@ -440,6 +440,7 @@ function openSheet(opts, builder) {
   };
   const onKey = (ev) => { if (ev.key === "Escape") close(); };
   document.addEventListener("keydown", onKey);
+  mask.__close = close; // dispatch 切换路由时走 close()，避免 keydown 监听泄漏
   const heading = el("div", { class: "sheet-heading" });
   const titleNode = el("div", { class: "sheet-title" }, opts.title || "");
   const descNode = el("div", { class: "sheet-desc" }, opts.desc || "");
@@ -468,9 +469,11 @@ function openMenu(anchor, items, opts) {
   opts = opts || {};
   const menu = el("div", { class: "menu", role: "menu" });
   if (opts.title) menu.append(el("div", { class: "menu-title" }, opts.title));
+  const onKey = (ev) => { if (ev.key === "Escape") close(); };
   const close = () => {
     menu.remove();
     document.removeEventListener("pointerdown", onDown, true);
+    document.removeEventListener("keydown", onKey);
     window.removeEventListener("scroll", close, true);
     window.removeEventListener("resize", close);
   };
@@ -487,6 +490,7 @@ function openMenu(anchor, items, opts) {
     menu.append(node);
   }
   const onDown = (ev) => { if (!menu.contains(ev.target)) close(); };
+  menu.__close = close;
   document.body.append(menu);
   // 定位：锚点下方，右对齐优先；越界则翻转
   const r = anchor.getBoundingClientRect();
@@ -499,6 +503,7 @@ function openMenu(anchor, items, opts) {
   menu.style.top = top + "px";
   setTimeout(() => {
     document.addEventListener("pointerdown", onDown, true);
+    document.addEventListener("keydown", onKey);
     window.addEventListener("scroll", close, true);
     window.addEventListener("resize", close);
   }, 0);
@@ -2267,7 +2272,7 @@ async function loadRoadsAndHistory(plugin, src, bid) {
     const prog = (h.progresses || {})[String(h.lastWatchEpisode)];
     lastWatched = { episode: h.lastWatchEpisode, road: prog ? prog.road || 0 : 0, progressMs: prog ? prog.progressMs : 0 };
   }
-  return { roads, lastWatched };
+  return { roads, lastWatched, history: h };
 }
 function playEpisodeParams(ctx, ep, epIdx, roadIdx) {
   const pp = {
@@ -2276,6 +2281,10 @@ function playEpisodeParams(ctx, ep, epIdx, roadIdx) {
     episode: String(epIdx + 1), road: String(roadIdx), src: ctx.src,
   };
   if (ctx.bid) pp.bid = ctx.bid;
+  // 播放页需要把「番剧名」和「集名」分开：标题栏显示 `番剧名 [集标识]`，
+  // 侧栏显示番剧名；旧链接没有这两个参数时 renderPlayer 会从 title 回退解析。
+  if (ctx.title) pp.series = ctx.title;
+  if (ep.name) pp.epname = ep.name;
   return pp;
 }
 // 选好来源后直接进播放：上次看到的集优先，否则第一条线路第一集（对齐桌面端）
@@ -3262,11 +3271,18 @@ function startCaptchaFlow(pluginName, keyword, onDone) {
 
 // ====== Dispatch ======
 function dispatch() {
-  // 路由切换时收掉挂在 body 上的 sheet / menu（浏览器后退不会经过它们的 close）
-  document.querySelectorAll(".sheet-mask, .menu, .toast").forEach((n) => n.remove());
-  // 离开播放页时释放播放器资源（player.js）：键盘监听 + 视频解码管线
-  if (typeof disposePlayerKeys === "function") disposePlayerKeys();
-  if (typeof disposeActiveVideo === "function") disposeActiveVideo();
+  // 路由切换时收掉挂在 body 上的 sheet / menu（浏览器后退不会经过它们的 close）。
+  // 走 close() 而不是直接 remove()，否则 openSheet/openMenu 注册的全局监听会泄漏。
+  document.querySelectorAll(".sheet-mask").forEach((n) => {
+    if (typeof n.__close === "function") n.__close(); else n.remove();
+  });
+  document.querySelectorAll(".menu").forEach((n) => {
+    if (typeof n.__close === "function") n.__close(); else n.remove();
+  });
+  document.querySelectorAll(".toast").forEach((n) => n.remove());
+  // 离开播放页时释放播放器资源（player.js）：键盘/手势监听、hls.js、弹幕、进度上报
+  if (typeof disposePlayerSession === "function") disposePlayerSession();
+  document.documentElement.classList.remove("player-mode");
   const { path, params } = parseRoute();
   if (path === "/home" || path === "/") return renderHome(params);
   if (path === "/search") return renderSearch(params);
@@ -3274,11 +3290,15 @@ function dispatch() {
   if (path === "/my/rules") return renderMyRules(params && params.tab);
   if (path === "/bangumi") return renderBangumiDetail(params);
   if (path === "/episodes") return renderEpisodes(params);
-  if (path === "/play") return renderPlayer(params);
+  if (path === "/play") { if (typeof renderPlayer === "function") return renderPlayer(params); return; }
   go("/home");
 }
 
 window.addEventListener("hashchange", dispatch);
 
-// 启动顺序：先拉主题与设置（视觉不闪、镜像开关就位），再 dispatch
-loadTheme().finally(dispatch);
+// 启动顺序：先拉主题与设置（视觉不闪、镜像开关就位），等 DOMContentLoaded
+// （player.js 是 app.js 之后的第二个 script，必须等它执行完）再 dispatch。
+const _bootTheme = loadTheme();
+const _boot = () => _bootTheme.then(dispatch, dispatch);
+if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", _boot, { once: true });
+else _boot();

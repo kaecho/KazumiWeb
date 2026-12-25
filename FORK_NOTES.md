@@ -41,6 +41,25 @@
 
 `.github/workflows/build-image.yml`（`workflow_dispatch`）：构建 linux/amd64 镜像并推送到 `ghcr.io/<owner>/kazumiweb`。凭证走运行时环境变量，构建时不需要 secrets。
 
+
+### 5. Web 播放页：Kazumi 官方播放页 1:1 复刻
+
+把 `/play` 从「浏览器原生 `<video controls>` + 普通右侧栏」重做为 Kazumi 官方 App 播放页样式（参考截图）：
+
+- `web/player.js` 重写为 `PlayerPage` 实例 + `DanmakuLayer`：
+  - 自绘顶栏/底栏/进度条/弹幕输入/倍速/画面比例/选集面板/全屏；4s 自动隐藏、悬停保持、HUD。
+  - 鼠标/触摸手势（单击/双击/长按 2x/横滑快进/左半亮度/右半音量/滚轮音量）、官方默认快捷键。
+  - 右侧 overlay 侧栏（横屏/桌面）或下方常显面板（竖屏）：ConnectedTabs 选集/评论、线路选择、网格/列表、>50 集分段条、定位、下载提示、评论卡片与分集选择、回复展开、最新/最早排序。
+  - 弹幕：滚动/顶部/底部、彩色/描边/字号/透明度/显示区域/行间距、跟随倍速、时间偏移、屏蔽关键词/正则、本地回显发送、源切换、设置 sheet。
+  - 续播、自动下一集、进度上报、收藏、播放信息/日志、截图（canvas 抓帧）、浏览器 PiP、全屏、重新解析。
+- `web/styles.css` 新增 `.kp-*` 播放页样式（约 500 行）与 `html.player-mode` 布局覆盖；不改 `/episodes`、详情页既有规则。
+- `web/app.js`：`dispatch()` 改调 `disposePlayerSession()` 并移除 `player-mode`；`openSheet`/`openMenu` 支持 `__close` 与 Escape，避免路由切换时监听泄漏；`playEpisodeParams` 增加 `series`/`epname`；`loadRoadsAndHistory` 返回 `history`。
+- 保持现有 `/api/*` 契约不变；服务端未新增接口。
+
+**Web 版限制**：内核为 HTML5 `<video>` + `hls.js`（非 libmpv）；超分辨率不可用（保留入口说明）；系统亮度用画面 CSS 调光；桌面 PiP 用浏览器 PiP；截图直接下载（无候选图库）；离线缓存/一起看/远程投屏/外部播放/定时关闭/面板锁定未提供；弹幕发送为本地回显；iOS 全屏为 CSS 伪全屏。
+
+**部署注意**：服务器 `/opt/kazumiweb/docker-compose.yml` 增加 `./web:/app/web:ro`，前端改完只需同步 `web/`，无需重建镜像；镜像内置的旧前端保留用于回滚。
+
 ## 部署
 
 目标：`huhawei-sg` 的 `/opt/kazumiweb`，通过 Cloudflare Tunnel 暴露为 `https://kazumi.818999.xyz`。部署文件在服务器 `/opt/kazumiweb/`（`docker-compose.yml` + `.env` + `data/`），不在本仓库。
