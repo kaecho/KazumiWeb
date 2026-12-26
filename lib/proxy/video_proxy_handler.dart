@@ -83,6 +83,15 @@ class VideoProxyHandler {
       );
     }
 
+    if ((subPath == null || subPath.isEmpty) &&
+        session.localPlaylist != null) {
+      return _rewritePlaylistText(
+        session.localPlaylist!,
+        Uri.parse('https://local.invalid/'),
+        token,
+      );
+    }
+
     final String targetUrl;
     if (subPath == null || subPath.isEmpty) {
       targetUrl = session.originalUrl;
@@ -188,20 +197,27 @@ class VideoProxyHandler {
   }) async {
     final bodyBytes = await _readAll(upstreamResponse);
     final bodyText = utf8.decode(bodyBytes, allowMalformed: true);
+    return _rewritePlaylistText(bodyText, targetUri, token);
+  }
 
-    // Media playlist 走"解析 + 广告过滤 + 重写"路径，浏览器拿到的是 clean m3u8。
-    // Master playlist 不含 segment，没有可过滤的内容，用旧 rewriter 直接改写
-    // variants URI。
+  /// Media playlist 走"解析 + 广告过滤 + 重写"路径，浏览器拿到的是 clean m3u8。
+  /// Master playlist 不含 segment，没有可过滤的内容，用 rewriter 改写 variants
+  /// 与分离音轨 URI。POST 嗅探得到的本地播放列表也复用这条路径。
+  Response _rewritePlaylistText(
+    String bodyText,
+    Uri baseUri,
+    String token,
+  ) {
     final String rewritten;
     if (M3u8Parser.detectType(bodyText) == M3u8Type.media) {
       rewritten = _buildFilteredMediaPlaylist(
         bodyText: bodyText,
-        baseUri: targetUri,
+        baseUri: baseUri,
         token: token,
       );
     } else {
       final rewriter = M3u8Rewriter(
-        baseUrl: targetUri,
+        baseUrl: baseUri,
         subUriBuilder: (absUrl) => buildSubUrl(token, absUrl),
       );
       rewritten = rewriter.rewrite(bodyText);
@@ -230,7 +246,11 @@ class VideoProxyHandler {
       final playlist =
           M3u8Parser.parseMediaPlaylist(bodyText, baseUri.toString());
       final originalCount = playlist.segments.length;
-      final filtered = M3u8AdFilter.filterAds(playlist.segments);
+      var filtered = M3u8AdFilter.filterAds(playlist.segments);
+      if (filtered.isEmpty && originalCount > 0) {
+        // 广告过滤不应让整条播放列表消失；极端情况下保留原列表。
+        filtered = playlist.segments;
+      }
       final removed = originalCount - filtered.length;
       if (removed > 0) {
         logInfo(
@@ -241,9 +261,14 @@ class VideoProxyHandler {
           ? playlist.targetDuration
           : M3u8AdFilter.calculateTargetDuration(filtered);
 
+      final hasMap = filtered.any((s) => s.map != null);
+      final hasByteRange = filtered.any((s) =>
+          s.byteRange != null || s.map?.byteRange != null);
+      final version = hasMap ? 7 : (hasByteRange ? 4 : 3);
+
       final sb = StringBuffer();
       sb.writeln('#EXTM3U');
-      sb.writeln('#EXT-X-VERSION:3');
+      sb.writeln('#EXT-X-VERSION:$version');
       sb.writeln('#EXT-X-TARGETDURATION:${targetDuration.ceil()}');
       sb.writeln('#EXT-X-MEDIA-SEQUENCE:0');
       if (playlist.isVod) {
@@ -253,8 +278,25 @@ class VideoProxyHandler {
       int lastDiscontinuityGroup =
           filtered.isNotEmpty ? filtered.first.discontinuityGroup : 0;
       M3u8Key? lastKey;
-      // 强制首段也写一次 #EXT-X-KEY，避免遗漏；用一个哨兵触发首次差异检测。
-      var firstSegment = true;
+      M3u8Map? lastMap;
+
+      void writeKey(M3u8Key? key) {
+        if (key == lastKey) return;
+        if (key == null) {
+          if (lastKey != null) {
+            sb.writeln('#EXT-X-KEY:METHOD=NONE');
+          }
+        } else {
+          final proxiedKeyUri = buildSubUrl(token, key.uri);
+          final keySb = StringBuffer(
+              '#EXT-X-KEY:METHOD=${key.method},URI="$proxiedKeyUri"');
+          if (key.iv != null) {
+            keySb.write(',IV=${key.iv}');
+          }
+          sb.writeln(keySb.toString());
+        }
+        lastKey = key;
+      }
 
       for (int i = 0; i < filtered.length; i++) {
         final seg = filtered[i];
@@ -264,26 +306,26 @@ class VideoProxyHandler {
           lastDiscontinuityGroup = seg.discontinuityGroup;
         }
 
-        if (firstSegment || seg.key != lastKey) {
-          if (seg.key == null) {
-            // 仅当上一段有 key 时显式声明 NONE 关闭加密
-            if (lastKey != null) {
-              sb.writeln('#EXT-X-KEY:METHOD=NONE');
-            }
+        final map = seg.map;
+        if (map != null && map != lastMap) {
+          writeKey(map.key);
+          final proxiedMapUri = buildSubUrl(token, map.uri);
+          final range = map.byteRange;
+          if (range == null) {
+            sb.writeln('#EXT-X-MAP:URI="$proxiedMapUri"');
           } else {
-            final proxiedKeyUri = buildSubUrl(token, seg.key!.uri);
-            final keySb = StringBuffer(
-                '#EXT-X-KEY:METHOD=${seg.key!.method},URI="$proxiedKeyUri"');
-            if (seg.key!.iv != null) {
-              keySb.write(',IV=${seg.key!.iv}');
-            }
-            sb.writeln(keySb.toString());
+            sb.writeln(
+                '#EXT-X-MAP:URI="$proxiedMapUri",BYTERANGE="${range.length}@${range.offset}"');
           }
-          lastKey = seg.key;
-          firstSegment = false;
+          lastMap = map;
         }
+        writeKey(seg.key);
 
         sb.writeln('#EXTINF:${seg.duration.toStringAsFixed(6)},');
+        final range = seg.byteRange;
+        if (range != null) {
+          sb.writeln('#EXT-X-BYTERANGE:${range.length}@${range.offset}');
+        }
         sb.writeln(buildSubUrl(token, seg.uri));
       }
 

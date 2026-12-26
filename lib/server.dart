@@ -26,6 +26,8 @@ import 'package:kazumi_web/request/core/dio_factory.dart';
 import 'package:kazumi_web/request/core/network_exception.dart';
 import 'package:kazumi_web/proxy/video_proxy_handler.dart';
 import 'package:kazumi_web/request/apis/danmaku_api.dart';
+import 'package:kazumi_web/request/config/rules_repository_config.dart';
+import 'package:kazumi_web/services/network/rules_mirror.dart';
 import 'package:kazumi_web/services/plugin/rule_engine_models.dart';
 import 'package:kazumi_web/services/storage/storage.dart';
 import 'package:kazumi_web/services/video_source/video_source_service.dart';
@@ -37,7 +39,7 @@ import 'package:kazumi_web/utils/http_headers.dart';
 /// 视频源解析、弹幕聚合全部在本进程完成；观看历史与收藏自持。
 /// 对浏览器暴露的 /api/* 契约与旧实现完全一致，Web UI 零改动。
 /// 应用版本（与 pubspec.yaml 保持一致，web 端"关于"页展示用）。
-const String appVersion = '0.2.0';
+const String appVersion = '0.3.0';
 
 class KazumiWebServer {
   KazumiWebServer({
@@ -334,6 +336,23 @@ class KazumiWebServer {
         plugin: plugin,
         episodeUrl: fullEpisodeUrl,
       );
+      String? localPlaylist;
+      if (!source.url.startsWith('http://') &&
+          !source.url.startsWith('https://')) {
+        final localPath = source.url.startsWith('file://')
+            ? Uri.parse(source.url).toFilePath()
+            : source.url;
+        final file = File(localPath);
+        if (!await file.exists()) {
+          return _jsonError(
+              502, 'local_playlist_missing', '解析到的本地播放列表不存在');
+        }
+        localPlaylist = await file.readAsString();
+        // 文件只用于把 POST 嗅探结果跨进程交给 server；读入内存后即可删除。
+        try {
+          await file.delete();
+        } catch (_) {}
+      }
       final session = ProxySession(
         originalUrl: source.url,
         referer: plugin.referer,
@@ -341,6 +360,7 @@ class KazumiWebServer {
             plugin.userAgent.isEmpty ? getRandomUA() : plugin.userAgent,
         pluginName: plugin.name,
         createdAt: DateTime.now(),
+        localPlaylist: localPlaylist,
       );
       final token = _sessionStore.register(session);
       return _json({
@@ -348,7 +368,8 @@ class KazumiWebServer {
         'playUrl': VideoProxyHandler.buildRootUrl(token),
         'originalUrl': session.originalUrl,
         'pluginName': session.pluginName,
-        'streamType': _detectStreamType(source.url),
+        'streamType':
+            localPlaylist != null ? 'hls' : _detectStreamType(source.url),
       });
     } on VideoSourceTimeoutException catch (e) {
       return _jsonError(504, 'resolve_timeout', e.toString());
@@ -495,7 +516,11 @@ class KazumiWebServer {
         item['installed'] = installed.containsKey(name);
         item['installedVersion'] = installed[name];
       }
-      return _json({'items': catalog});
+      return _json({
+        'items': catalog,
+        'repository': registry.ruleRepository,
+        'mirror': RulesMirror.current.name,
+      });
     } catch (e) {
       logWarn('rules catalog fetch failed', e);
       return _jsonError(502, 'catalog_failed', '规则仓库暂时不可用，请稍后重试');
@@ -516,6 +541,8 @@ class KazumiWebServer {
     try {
       final plugin = await registry.installFromShop(name);
       return _json({'ok': true, 'name': plugin.name, 'version': plugin.version});
+    } on FormatException catch (e) {
+      return _jsonError(400, 'incompatible_rule', e.message);
     } catch (e) {
       logWarn('rule install failed: $name', e);
       return _jsonError(502, 'install_failed', '规则 $name 安装失败：$e');
@@ -712,7 +739,7 @@ class KazumiWebServer {
   //
   // web 端可调的设置白名单。值默认跟随桌面版 Kazumi（若存在），
   // 用户在 web 端显式修改后停止跟随（见 GStorage.putSettingUser）。
-  static const Map<String, SettingKey<bool>> _webSettings = {
+  static const Map<String, SettingKey<bool>> _webBoolSettings = {
     'enableBangumiProxy': SettingsKeys.enableBangumiProxy,
     'enableGitProxy': SettingsKeys.enableGitProxy,
     // HTTP 代理开关：部分网络对 Dart 的 TLS 指纹做选择性 RST（直连
@@ -721,9 +748,24 @@ class KazumiWebServer {
     'proxyEnable': SettingsKeys.proxyEnable,
   };
 
+  static const Map<String, SettingKey<String>> _webStringSettings = {
+    'rulesMirror': SettingsKeys.rulesMirror,
+    'ruleRepositoryUrl': SettingsKeys.ruleRepositoryUrl,
+  };
+
+  static const Set<String> _ruleMirrorValues = {
+    '',
+    'direct',
+    'ghProxy',
+    'ghfast',
+    'gitcode',
+  };
+
   Response _handleGetSettings(Request request) {
     return _json({
-      for (final entry in _webSettings.entries)
+      for (final entry in _webBoolSettings.entries)
+        entry.key: GStorage.getSetting(entry.value),
+      for (final entry in _webStringSettings.entries)
         entry.key: GStorage.getSetting(entry.value),
     });
   }
@@ -735,13 +777,48 @@ class KazumiWebServer {
     } catch (_) {
       return _jsonError(400, 'invalid_body', 'body must be json');
     }
+
+    // 先校验字符串设置，避免部分写入后才发现非法值。
+    String? rulesMirrorValue;
+    if (json.containsKey('rulesMirror')) {
+      final value = json['rulesMirror'];
+      if (value is! String || !_ruleMirrorValues.contains(value)) {
+        return _jsonError(400, 'invalid_params', 'rulesMirror is invalid');
+      }
+      rulesMirrorValue = value;
+    }
+    String? repositoryValue;
+    if (json.containsKey('ruleRepositoryUrl')) {
+      final value = json['ruleRepositoryUrl'];
+      if (value is! String) {
+        return _jsonError(400, 'invalid_params', 'ruleRepositoryUrl must be a string');
+      }
+      try {
+        repositoryValue = RulesRepositoryConfig.normalizeForStorage(value);
+      } on FormatException catch (e) {
+        return _jsonError(400, 'invalid_rule_repository', e.message);
+      }
+    }
+
     var changed = 0;
-    for (final entry in _webSettings.entries) {
+    for (final entry in _webBoolSettings.entries) {
       final value = json[entry.key];
       if (value is bool) {
         await GStorage.putSettingUser(entry.value, value);
         changed++;
       }
+    }
+    if (rulesMirrorValue != null) {
+      await GStorage.putSettingUser(SettingsKeys.rulesMirror, rulesMirrorValue);
+      // 兼容旧客户端/桌面跟随：布尔开关与具体镜像保持一致。
+      await GStorage.putSettingUser(
+          SettingsKeys.enableGitProxy, rulesMirrorValue != 'direct');
+      changed++;
+    }
+    if (repositoryValue != null) {
+      await GStorage.putSettingUser(
+          SettingsKeys.ruleRepositoryUrl, repositoryValue);
+      changed++;
     }
     if (changed == 0) {
       return _jsonError(400, 'invalid_params', 'no recognized settings');

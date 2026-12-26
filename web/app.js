@@ -235,6 +235,7 @@ const ICONS = {
   add: '<svg viewBox="0 0 24 24"><path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/></svg>',
   sync: '<svg viewBox="0 0 24 24"><path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46C19.54 15.03 20 13.57 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74C4.46 8.97 4 10.43 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/></svg>',
   public: '<svg viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 17.93c-3.95-.49-7-3.85-7-7.93 0-.62.08-1.21.21-1.79L9 15v1c0 1.1.9 2 2 2v1.93zm6.9-2.54c-.26-.81-1-1.39-1.9-1.39h-1v-3c0-.55-.45-1-1-1H8v-2h2c.55 0 1-.45 1-1V7h2c1.1 0 2-.9 2-2v-.41c2.93 1.19 5 4.06 5 7.41 0 2.08-.8 3.97-2.1 5.39z"/></svg>',
+  link: '<svg viewBox="0 0 24 24"><path d="M3.9 12c0-1.71 1.39-3.1 3.1-3.1h4V7H7c-2.76 0-5 2.24-5 5s2.24 5 5 5h4v-1.9H7c-1.71 0-3.1-1.39-3.1-3.1zM8 13h8v-2H8v2zm9-6h-4v1.9h4c1.71 0 3.1 1.39 3.1 3.1s-1.39 3.1-3.1 3.1h-4V17h4c2.76 0 5-2.24 5-5s-2.24-5-5-5z"/></svg>',
   checklist: '<svg viewBox="0 0 24 24"><path d="M22 7h-9v2h9V7zm0 8h-9v2h9v-2zM5.54 11 2 7.46l1.41-1.41 2.12 2.12 4.24-4.24 1.41 1.41L5.54 11zm0 8L2 15.46l1.41-1.41 2.12 2.12 4.24-4.24 1.41 1.41L5.54 19z"/></svg>',
   content_paste: '<svg viewBox="0 0 24 24"><path d="M19 2h-4.18C14.4.84 13.3 0 12 0c-1.3 0-2.4.84-2.82 2H5c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-7 0c.55 0 1 .45 1 1s-.45 1-1 1-1-.45-1-1 .45-1 1-1zm7 18H5V4h2v3h10V4h2v16z"/></svg>',
   cloud_off: '<svg viewBox="0 0 24 24"><path d="M19.35 10.04C18.67 6.59 15.64 4 12 4c-1.48 0-2.85.43-4.01 1.17l1.46 1.46C10.21 6.23 11.08 6 12 6c3.04 0 5.5 2.46 5.5 5.5v.5H19c1.66 0 3 1.34 3 3 0 1.13-.64 2.11-1.56 2.62l1.45 1.45C23.16 18.16 24 16.68 24 15c0-2.64-2.05-4.78-4.65-4.96zM3 5.27l2.75 2.74C2.56 8.15 0 10.77 0 14c0 3.31 2.69 6 6 6h11.73l2 2L21 20.73 4.27 4 3 5.27zM7.73 10l8 8H6c-2.21 0-4-1.79-4-4s1.79-4 4-4h1.73z"/></svg>',
@@ -2490,6 +2491,89 @@ function buildEpisodeCommentRow(c) {
 // 我的（my_space_view.dart 紧凑布局 × KazumiWeb 能力：历史 / 规则 / 网络 / 外观 / 关于）
 // ============================================================
 const THEME_MODE_LABELS = { system: "跟随系统", light: "浅色", dark: "深色" };
+function localDateKey(d) {
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+}
+function renderWeeklyActivity(node, items) {
+  if (!node) return;
+  node.innerHTML = "";
+  const now = new Date();
+  const days = [];
+  for (let i = 6; i >= 0; i--) {
+    const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+    days.push({ date, key: localDateKey(date), count: 0 });
+  }
+  const byKey = new Map(days.map((d) => [d.key, d]));
+  const lastPlayed = new Map();
+  for (const h of items || []) {
+    for (const [ep, progress] of Object.entries(h.progresses || {})) {
+      if (!progress || typeof progress !== "object") continue;
+      const ts = Number(progress.updatedAt || progress.updatedAtMs || 0);
+      if (!Number.isFinite(ts) || ts <= 0) continue;
+      const id = h.bangumiId + ":" + ep;
+      lastPlayed.set(id, Math.max(lastPlayed.get(id) || 0, ts));
+    }
+  }
+  for (const ts of lastPlayed.values()) {
+    const day = byKey.get(localDateKey(new Date(ts)));
+    if (day) day.count++;
+  }
+  const total = days.reduce((n, d) => n + d.count, 0);
+  const max = Math.max(1, ...days.map((d) => d.count));
+  node.append(
+    el("div", { class: "stats-week-head" },
+      el("span", { class: "stats-week-title" }, "近 7 天观看"),
+      el("span", { class: "stats-week-total" }, total + " 集")),
+    el("div", { class: "stats-bars" }, ...days.map((d, i) => {
+      const label = i === 6 ? "今天" : "周" + "日一二三四五六"[d.date.getDay()];
+      const bar = el("div", { class: "stats-bar", style: d.count ? "height:" + Math.max(10, Math.round(d.count / max * 100)) + "%" : "height:4px" });
+      if (d.count) bar.textContent = String(d.count);
+      return el("div", { class: "stats-day", "aria-label": label + " " + d.count + " 集" },
+        el("div", { class: "stats-bar-wrap" }, bar),
+        el("div", { class: "stats-day-label" }, label));
+    })));
+}
+const RULE_MIRROR_LABELS = { direct: "直连", ghProxy: "gh-proxy", ghfast: "ghfast", gitcode: "GitCode" };
+function ruleMirrorLabel(key) { return RULE_MIRROR_LABELS[key] || "直连"; }
+function openRuleMirrorPicker(current, onPick) {
+  openSheet({ title: "规则仓库镜像", desc: "仅影响官方规则仓库，自定义仓库始终直连。", compact: true }, (body, close) => {
+    const opts = [
+      ["direct", "直连", "直接访问 GitHub"],
+      ["ghProxy", "gh-proxy", "默认镜像"],
+      ["ghfast", "ghfast", "备用镜像"],
+      ["gitcode", "GitCode", "国内镜像"],
+    ];
+    body.append(splitList(opts.map(([key, label, desc]) => splitRow(
+      tile({ icon: key === current ? "check_circle" : "public", title: label, desc }),
+      { onclick: () => { close(); onPick(key); } }))));
+  });
+}
+function openRuleRepositorySheet(current, onSaved) {
+  openSheet({ title: "规则仓库地址", desc: "仅添加信任的仓库，第三方规则可以访问任意网站并执行脚本。", compact: true }, (body, close) => {
+    const input = el("input", { class: "text-field", type: "url", placeholder: "https://raw.githubusercontent.com/Predidit/KazumiRules/main/", autocomplete: "off", spellcheck: "false" });
+    input.value = current || "";
+    const hint = el("div", { class: "field-hint" }, "填写 index.json 所在目录，留空使用官方仓库");
+    hint.style.color = "var(--on-surface-variant)";
+    const save = button("保存", { variant: "filled", icon: "done" });
+    save.addEventListener("click", async () => {
+      save.disabled = true;
+      try {
+        const saved = await fetchJsonPut("/api/settings", { ruleRepositoryUrl: input.value.trim() });
+        close();
+        toast(saved.ruleRepositoryUrl ? "已切换规则仓库" : "已恢复官方规则仓库");
+        if (onSaved) onSaved(saved.ruleRepositoryUrl || "");
+      } catch (e) {
+        hint.style.color = "var(--error)";
+        hint.textContent = e.message || "保存失败，请重试";
+        save.disabled = false;
+      }
+    });
+    input.addEventListener("keydown", (ev) => { if (ev.key === "Enter") save.click(); });
+    body.append(input, hint, el("div", { class: "sheet-actions", style: "border:none;padding:16px 0 0" },
+      button("取消", { variant: "text", onclick: close }), save));
+    setTimeout(() => { try { input.focus(); } catch (_) {} }, 30);
+  });
+}
 function currentThemeMode() { return localStorage.getItem("webThemeMode") || "system"; }
 
 async function renderTabMy(container) {
@@ -2510,6 +2594,8 @@ async function renderTabMy(container) {
       el("div", { class: "stat" }, bangumiNum, el("div", { class: "stat-label" }, "看过番剧")),
       el("div", { class: "stat-divider" }),
       el("div", { class: "stat" }, epNum, el("div", { class: "stat-label" }, "观看集数"))));
+  const weekChart = el("div", { class: "stats-week" });
+  stats.append(weekChart);
 
   // ---- 入口 tile ----
   const historyCap = el("div", { class: "cap" }, "查看观看记录");
@@ -2519,7 +2605,20 @@ async function renderTabMy(container) {
   const historyTile = myTile("history", "历史记录", historyCap, "", () => go("/my/history"));
   const rulesTile = myTile("extension", "规则管理", el("div", { class: "cap" }, "管理番剧资源规则"), "is-tertiary", () => go("/my/rules"));
 
-  // ---- 网络：三个服务端开关（PUT /api/settings，即时生效）+ 本地图片镜像 ----
+  // ---- 网络：服务端开关（PUT /api/settings，即时生效）+ 规则镜像 + 本地图片镜像 ----
+  let currentMirror = "direct";
+  const mirrorTile = tile({
+    icon: "extension", title: "规则仓库镜像", desc: "当前：" + ruleMirrorLabel(currentMirror), chevron: true,
+    onclick: () => openRuleMirrorPicker(currentMirror, async (key) => {
+      try {
+        const saved = await fetchJsonPut("/api/settings", { rulesMirror: key });
+        currentMirror = saved.rulesMirror || key;
+        const desc = mirrorTile.querySelector(".tile-desc");
+        if (desc) desc.textContent = "当前：" + ruleMirrorLabel(currentMirror);
+        toast("规则仓库镜像已切换为 " + ruleMirrorLabel(currentMirror));
+      } catch (e) { toast("设置失败：" + e.message); }
+    }),
+  });
   const serverSwitches = {};
   const netSwitch = (key, icon, title, desc) => {
     const t = switchTile({
@@ -2541,7 +2640,7 @@ async function renderTabMy(container) {
     title: "网络",
     rows: [
       splitRow(netSwitch("enableBangumiProxy", "open_in_browser", "Bangumi 镜像", "通过镜像服务器获取番剧数据（跟随桌面版，改动后独立生效）")),
-      splitRow(netSwitch("enableGitProxy", "extension", "规则仓库镜像", "通过镜像地址拉取规则仓库")),
+      splitRow(mirrorTile),
       splitRow(netSwitch("proxyEnable", "tune", "HTTP 代理", "视频源检索经本机代理访问（直连资源站不稳定时开启）")),
       splitRow(switchTile({
         icon: "label", title: "图片镜像", desc: "封面与头像经 wsrv.nl 转发，绕过 lain.bgm.tv 的 DNS 污染（仅本浏览器）",
@@ -2583,6 +2682,9 @@ async function renderTabMy(container) {
     for (const [key, t] of Object.entries(serverSwitches)) {
       t.querySelector(".m3-switch").setAttribute("aria-checked", String(!!s[key]));
     }
+    currentMirror = s.rulesMirror || (s.enableGitProxy ? "gitcode" : "direct");
+    const desc = mirrorTile.querySelector(".tile-desc");
+    if (desc) desc.textContent = "当前：" + ruleMirrorLabel(currentMirror);
   }).catch(() => {});
   try {
     const data = await fetchJson("/api/history/list?device=" + encodeURIComponent(getDeviceId()));
@@ -2596,10 +2698,12 @@ async function renderTabMy(container) {
     }
     bangumiNum.textContent = String(bangumiIds.size);
     epNum.textContent = String(episodes.size);
+    renderWeeklyActivity(weekChart, data.items || []);
     if (!bangumiIds.size) historyCap.textContent = "暂无观看记录";
   } catch (_) {
     bangumiNum.textContent = "0";
     epNum.textContent = "0";
+    renderWeeklyActivity(weekChart, []);
   }
 }
 
@@ -3101,7 +3205,22 @@ async function renderRuleShop() {
   $app.innerHTML = "";
   renderNavRail("my");
   window.scrollTo(0, 0);
-  const bar = appBar({ title: "规则仓库", back: true, compact: true });
+  let currentRepo = "";
+  let mirror = "direct";
+  const repoNote = el("div", { class: "rule-note" });
+  function updateRepoNote() {
+    repoNote.textContent = currentRepo
+      ? "当前仓库：" + currentRepo
+      : "当前使用官方规则仓库 · 镜像：" + ruleMirrorLabel(mirror);
+  }
+  const bar = appBar({ title: "规则仓库", back: true, compact: true, actions: [
+    iconBtn("link", { label: "规则仓库地址", onclick: () => openRuleRepositorySheet(currentRepo, (repo) => {
+      currentRepo = repo;
+      updateRepoNote();
+      items = null;
+      load(true);
+    }) }),
+  ] });
   const page = el("div", { class: "page narrow rules" });
   $app.append(bar, page);
 
@@ -3112,7 +3231,6 @@ async function renderRuleShop() {
   let filter = "all";         // all | installed | updatable
   let sortByName = false;
   let busy = new Set();
-  let gitProxy = null;
 
   const statusOf = (it) => !it.installed ? "install" : (it.version && it.installedVersion !== it.version ? "update" : "installed");
   const visible = () => (items || []).filter((it) =>
@@ -3122,7 +3240,7 @@ async function renderRuleShop() {
       ? (a, b) => (a.name || "").toLowerCase().localeCompare((b.name || "").toLowerCase())
       : (a, b) => (b.lastUpdate || 0) - (a.lastUpdate || 0));
 
-  page.append(ruleIntro({ title: "发现更多来源", icon: "public", desc: "浏览社区规则，为你的番剧搜索添加更多选择。" }));
+  page.append(ruleIntro({ title: "发现更多来源", icon: "public", desc: "浏览社区规则，为你的番剧搜索添加更多选择。" }), repoNote);
   const search = ruleSearch("搜索规则或作者", (v) => { keyword = v; renderList(); });
   const filters = el("div", { class: "rule-filters" });
   const sortBtn = button("最近更新", { variant: "text", icon: "sort", cls: "c-variant" });
@@ -3202,16 +3320,42 @@ async function renderRuleShop() {
     progress.style.visibility = "hidden";
     if (!items) {
       listNode.innerHTML = "";
-      const mirrorBtn = button(gitProxy ? "关闭规则镜像" : "启用规则镜像", { icon: "tune", onclick: async () => {
-        try { await fetchJsonPut("/api/settings", { enableGitProxy: !gitProxy }); gitProxy = !gitProxy; load(true); }
-        catch (e) { toast("设置失败：" + e.message); }
-      } });
-      listNode.append(errorState({ icon: "cloud_off", title: "无法访问规则仓库", message: "请检查网络连接，或切换规则仓库镜像后重试。", onRetry: () => load(true), actions: [mirrorBtn] }));
+      const actions = [];
+      if (!currentRepo) {
+        const mirrorBtn = button("切换规则仓库加速", { icon: "tune", onclick: () => openRuleMirrorPicker(mirror, async (key) => {
+          try {
+            const saved = await fetchJsonPut("/api/settings", { rulesMirror: key });
+            mirror = saved.rulesMirror || key;
+            updateRepoNote();
+            items = null;
+            load(true);
+          } catch (e) { toast("设置失败：" + e.message); }
+        }) });
+        actions.push(mirrorBtn);
+      }
+      actions.push(button("规则仓库地址", { icon: "link", onclick: () => openRuleRepositorySheet(currentRepo, (repo) => {
+        currentRepo = repo;
+        updateRepoNote();
+        items = null;
+        load(true);
+      }) }));
+      listNode.append(errorState({
+        icon: "cloud_off",
+        title: "无法访问规则仓库",
+        message: currentRepo ? "请检查自定义仓库地址和网络连接后重试。" : "请检查网络连接，或切换规则仓库镜像后重试。",
+        onRetry: () => load(true),
+        actions,
+      }));
       return;
     }
     renderFilters(); renderList();
   }
-  fetchJson("/api/settings").then((s) => { gitProxy = !!s.enableGitProxy; }).catch(() => {});
+  try {
+    const s = await fetchJson("/api/settings");
+    currentRepo = s.ruleRepositoryUrl || "";
+    mirror = s.rulesMirror || (s.enableGitProxy ? "gitcode" : "direct");
+    updateRepoNote();
+  } catch (_) { updateRepoNote(); }
   await load(false);
 }
 

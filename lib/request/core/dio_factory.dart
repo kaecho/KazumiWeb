@@ -28,7 +28,6 @@ class DioFactory {
         defaultHeaders: {
           'user-agent': getRandomUA(),
         },
-        interceptors: [_RulesMirrorInterceptor()],
       );
 
   static Dio get pluginDio => _pluginDio ??= _create(
@@ -113,29 +112,6 @@ class _BangumiMirrorInterceptor extends Interceptor {
         uri.path +
         (uri.hasQuery ? '?${uri.query}' : '');
     KazumiLogger().d('Bangumi mirror: $mirrored');
-    options.path = mirrored;
-    handler.next(options);
-  }
-}
-
-class _RulesMirrorInterceptor extends Interceptor {
-  @override
-  void onRequest(RequestOptions options, RequestInterceptorHandler handler) {
-    final enableGitProxy = GStorage.getSetting(SettingsKeys.enableGitProxy);
-    if (!enableGitProxy) {
-      handler.next(options);
-      return;
-    }
-
-    final url = options.uri.toString();
-    if (!url.startsWith(ApiEndpoints.pluginShop)) {
-      handler.next(options);
-      return;
-    }
-
-    final mirrored = ApiEndpoints.pluginShopMirror +
-        url.substring(ApiEndpoints.pluginShop.length);
-    KazumiLogger().d('Rules mirror: $mirrored');
     options.path = mirrored;
     handler.next(options);
   }

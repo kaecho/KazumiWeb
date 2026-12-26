@@ -124,6 +124,8 @@ class LibraryStore {
       'episode': episode,
       'road': road,
       'progressMs': progressMs,
+      // 用于“近 7 天观看”统计；旧记录没有该字段时前端会跳过。
+      'updatedAt': DateTime.now().millisecondsSinceEpoch,
     };
     if (deviceId != null && deviceId.isNotEmpty) {
       final devices = entry['devices'];

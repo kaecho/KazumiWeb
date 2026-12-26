@@ -1,6 +1,13 @@
 import 'dart:io';
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
+import 'package:crypto/crypto.dart';
+import 'package:path/path.dart' as path;
+
+import 'package:kazumi_web/m3u8_parser.dart';
+import 'package:kazumi_web/utils/media.dart';
 import 'package:kazumi_web/webview/video/impl/video_webview_windows_impl.dart';
 import 'package:kazumi_web/webview/video/impl/video_webview_linux_impl.dart';
 import 'package:kazumi_web/webview/video/impl/video_webview_apple_impl.dart';
@@ -47,6 +54,38 @@ abstract class VideoWebviewController<T> {
 
   Stream<(String, int)> get onVideoURLParser =>
       videoParserEventController.stream;
+
+  @protected
+  void notifyVideoSourceResolved(String url) {
+    videoParserEventController.add((url, offset));
+  }
+
+  /// Playlists fetched by non-GET requests cannot be replayed by URL, so they
+  /// are played from a local copy of [body]. The body is absolutized against
+  /// [url] so the web proxy can rewrite it without knowing the original page.
+  @protected
+  Future<void> notifySniffedSource(
+    String url, {
+    String? method,
+    String? body,
+  }) async {
+    if (method == null || body == null || method.toUpperCase() == 'GET') {
+      notifyVideoSourceResolved(url);
+      return;
+    }
+    try {
+      final playlist = M3u8Parser.absolutizeUris(body, url);
+      final name = 'kazumi_${md5.convert(utf8.encode(playlist))}.m3u8';
+      final file = File(path.join(await getPlayerTempPath(), name));
+      await file.writeAsString(playlist);
+      logEventController.add('Loading $method playlist body from $url');
+      notifyVideoSourceResolved(file.path);
+    } catch (error) {
+      logEventController.add(
+          'Failed to materialize $method playlist from $url: $error');
+      notifyVideoSourceResolved(url);
+    }
+  }
 
   void disposeEventControllers() {
     if (!initEventController.isClosed) {

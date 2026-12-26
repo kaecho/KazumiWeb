@@ -212,9 +212,11 @@ git diff <old-tag>..<new-tag> -- lib/plugins lib/services/plugin \
 差异搬运后重跑 `flutter analyze` 即可发现签名级适配点。以下文件是有意的裁剪或替身，文件头有注明，同步时跳过：
 `services/storage/storage.dart`、`utils/constants.dart`、`request/core/network_config.dart`、`webview/video/video_webview_controller.dart`。
 
+当前 fork 已跟进到上游 v2.5.1 的 Web 相关改动：规则 API level 10、自定义规则仓库/镜像、验证码收割、webkit_webview 懒加载嗅探与 POST m3u8、fMP4 HLS（`EXT-X-MAP`/字节范围/分离音轨）、集数 URL 兼容和播放器弹幕编辑暂停。新增的 `request/config/rules_repository_config.dart`、`services/network/rules_mirror.dart`、`utils/async_single_flight.dart` 也按上游同路径搬运。
+
 `dio` 必须与上游 `pubspec.lock` 锁定同一版本，否则拷贝代码中的 `switch` 会因枚举不穷尽而编译失败。
 
-本 fork 的额外改动见 [`FORK_NOTES.md`](FORK_NOTES.md)：弹幕模块已同步到上游 Kazumi v2.3.9（v2 搜索接口、`hasMore`、`chConvert`），凭证文件支持运行时环境变量注入。
+本 fork 的额外改动见 [`FORK_NOTES.md`](FORK_NOTES.md)：弹幕模块已同步到上游 Kazumi v2.3.9（v2 搜索接口、`hasMore`、`chConvert`），凭证文件支持运行时环境变量注入；v2.4.0–v2.5.1 的 Web 相关同步见同文件第 6 节。
 
 ## 美术资源
 

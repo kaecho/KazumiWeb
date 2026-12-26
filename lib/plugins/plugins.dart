@@ -14,6 +14,8 @@ export 'package:kazumi_web/services/plugin/rule_engine_models.dart'
         SearchErrorException,
         ChapterErrorException;
 
+String pluginNameKey(String name) => name.toLowerCase();
+
 class Plugin {
   static final RuleEngine _ruleEngine = RuleEngine();
 
@@ -220,6 +222,13 @@ class Plugin {
       source,
       cancelToken: cancelToken,
     );
+  }
+
+  /// Parses HTML harvested from the captcha webview as a search result;
+  /// returns null when not applicable, letting callers fall back to
+  /// [queryBangumi].
+  PluginSearchResponse? parseHarvestedSearch(String html) {
+    return _ruleEngine.tryParseHarvestedSearch(_executionConfig, html);
   }
 
   Future<PluginSearchResponse> queryBangumi(

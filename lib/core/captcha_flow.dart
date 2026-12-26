@@ -78,7 +78,7 @@ class CaptchaFlow {
 
   Completer<void>? _automatedCompleter;
 
-  void _automatedDone() {
+  void _automatedDone(String _) {
     final completer = _automatedCompleter;
     if (completer != null && !completer.isCompleted) {
       completer.complete();
@@ -108,12 +108,12 @@ class CaptchaFlow {
       inputXpath: plugin.antiCrawlerConfig.captchaInput,
       buttonXpath: plugin.antiCrawlerConfig.captchaButton,
       pluginName: plugin.name,
-      onVerified: () {
+      onVerified: (_) {
         if (!done.isCompleted) done.complete();
       },
     );
     try {
-      await done.future.timeout(const Duration(seconds: 10));
+      await done.future.timeout(const Duration(seconds: 15));
       await _disposeSession();
       return true;
     } on TimeoutException {
@@ -128,7 +128,7 @@ class CaptchaFlow {
     final pluginName = _activePlugin;
     if (service != null && pluginName != null) {
       try {
-        await service.saveAndUnload(pluginName);
+        await service.cancelAndSave(pluginName);
       } catch (e) {
         KazumiLogger().w('CaptchaFlow: cancel save failed', error: e);
       }

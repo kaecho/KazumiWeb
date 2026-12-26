@@ -752,6 +752,16 @@ select.btn {
 .stat-num { font-size: var(--display-small-size); line-height: var(--display-small-height); font-weight: 800; font-variant-numeric: tabular-nums; }
 .stat-label { font-size: var(--label-medium-size); font-weight: var(--label-medium-weight); letter-spacing: var(--label-medium-letter-spacing); opacity: 0.85; }
 .stat-divider { width: 1px; background: currentColor; opacity: 0.2; margin: 4px 24px; }
+.stats-week { margin-top: 16px; }
+.stats-week-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+.stats-week-title { font-size: var(--label-large-size); font-weight: 700; }
+.stats-week-total { font-size: var(--body-small-size); opacity: 0.8; font-variant-numeric: tabular-nums; }
+.stats-bars { display: flex; align-items: flex-end; gap: 6px; height: 88px; }
+.stats-day { flex: 1; min-width: 0; height: 100%; display: flex; flex-direction: column; align-items: center; gap: 4px; }
+.stats-bar-wrap { flex: 1; width: 100%; display: flex; align-items: flex-end; justify-content: center; }
+.stats-bar { width: 100%; max-width: 28px; border-radius: 999px; background: var(--primary); color: var(--on-primary); display: flex; align-items: flex-start; justify-content: center; padding-top: 2px; box-sizing: border-box; overflow: hidden; font-size: 10px; font-weight: 700; line-height: 1.4; }
+.stats-card.is-wide .stats-bar { background: var(--primary-container); color: var(--on-primary-container); }
+.stats-day-label { font-size: 10px; opacity: 0.75; white-space: nowrap; }
 .my-tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 12px 0 24px; }
 .my-tile {
   background: var(--secondary-container); color: var(--on-secondary-container); border-radius: var(--r-xl); padding: 16px;

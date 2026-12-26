@@ -10,10 +10,16 @@ class ProxySession {
     required this.userAgent,
     required this.pluginName,
     required this.createdAt,
+    this.localPlaylist,
   });
 
   /// 解析得到的主资源 URL（通常是一个 m3u8 或 mp4 的直链）。
+  /// 当 [localPlaylist] 非空时，这里保存生成它的临时文件路径，仅用于日志。
   final String originalUrl;
+
+  /// POST 嗅探得到的 m3u8 正文。浏览器无法重放原始请求，所以服务端
+  /// 直接持有这份已绝对化 URI 的播放列表，并在 `/proxy/<token>` 返回。
+  final String? localPlaylist;
 
   /// 源站要求的 Referer，用 plugin 的 referer 字段。
   final String referer;

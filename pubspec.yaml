@@ -1,6 +1,6 @@
 name: kazumi_web
 description: Standalone Kazumi web server — browse & watch anime from any LAN browser, powered by the Kazumi rule ecosystem.
-version: 0.2.0
+version: 0.3.0
 publish_to: none
 
 environment:
@@ -28,9 +28,8 @@ dependencies:
   webview_windows:
     git:
       url: https://github.com/Predidit/flutter-webview-windows.git
-  desktop_webview_window:
-    git:
-      url: https://github.com/Predidit/linux_webview_window.git
+      ref: 742668be8b0ff3c6990431d5cd89c4fd521b598c
+  webkit_webview: ^0.1.2
   flutter_inappwebview_platform_interface: ^1.3.0+1
   flutter_inappwebview_macos: ^1.1.2
   # Logging & data dir

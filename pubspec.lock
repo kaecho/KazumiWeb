@@ -105,15 +105,6 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "0.7.14"
-  desktop_webview_window:
-    dependency: "direct main"
-    description:
-      path: "."
-      ref: HEAD
-      resolved-ref: b429f8ba6b8a99cd0f7eb5fe8d1621f325635c3d
-      url: "https://github.com/Predidit/linux_webview_window.git"
-    source: git
-    version: "0.2.4"
   dio:
     dependency: "direct main"
     description:
@@ -814,12 +805,20 @@ packages:
       url: "https://pub.dev"
     source: hosted
     version: "1.1.1"
+  webkit_webview:
+    dependency: "direct main"
+    description:
+      name: webkit_webview
+      sha256: fa3770813b55e984d3d68f6442a9b7356b2e621e9a00ea5c1d6128d1122c66e9
+      url: "https://pub.dev"
+    source: hosted
+    version: "0.1.2"
   webview_windows:
     dependency: "direct main"
     description:
       path: "."
-      ref: HEAD
-      resolved-ref: "8e3578e6032c93f1723f58db930d480b7828d796"
+      ref: "742668be8b0ff3c6990431d5cd89c4fd521b598c"
+      resolved-ref: "742668be8b0ff3c6990431d5cd89c4fd521b598c"
       url: "https://github.com/Predidit/flutter-webview-windows.git"
     source: git
     version: "0.4.0"

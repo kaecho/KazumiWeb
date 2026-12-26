@@ -126,6 +126,7 @@ const KP_PREF_DEFAULTS = {
   muted: false,
   autoNext: true,
   brightness: 1.0,
+  pauseOnDanmakuEdit: null,
 };
 function kpLoadPrefs() {
   let stored = {};
@@ -138,6 +139,11 @@ function kpLoadPrefs() {
   out.muted = !!out.muted;
   out.autoNext = out.autoNext !== false;
   out.brightness = Number.isFinite(Number(out.brightness)) ? kpClamp(Number(out.brightness), 0.15, 1) : 1.0;
+  if (out.pauseOnDanmakuEdit == null) {
+    try { out.pauseOnDanmakuEdit = !window.matchMedia("(hover: hover) and (pointer: fine)").matches; }
+    catch (_) { out.pauseOnDanmakuEdit = false; }
+  }
+  out.pauseOnDanmakuEdit = !!out.pauseOnDanmakuEdit;
   return out;
 }
 function kpSavePrefs(prefs) {
@@ -574,6 +580,8 @@ class PlayerPage {
     this.listeners = [];
     this.openSheets = [];
     this.pipActive = false;
+    this.danmakuEditPaused = false;
+    this.danmakuEditWasPlaying = false;
     this.dom = {};
   }
 
@@ -851,8 +859,26 @@ class PlayerPage {
     });
 
     // 弹幕输入
-    this.on(this.danmakuInput, "focus", () => { this.holdControls("input"); });
-    this.on(this.danmakuInput, "blur", () => { this.releaseControls("input"); });
+    this.on(this.danmakuInput, "focus", () => {
+      this.holdControls("input");
+      if (!this.prefs.pauseOnDanmakuEdit || !this.video) return;
+      this.danmakuEditWasPlaying = !this.video.paused && !this.video.ended;
+      if (this.danmakuEditWasPlaying) {
+        this.danmakuEditPaused = true;
+        try { this.video.pause(); } catch (_) {}
+      }
+    });
+    this.on(this.danmakuInput, "blur", () => {
+      this.releaseControls("input");
+      if (!this.danmakuEditPaused) return;
+      this.danmakuEditPaused = false;
+      if (this.danmakuEditWasPlaying && this.video && this.video.paused &&
+          !this.video.ended && !this.destroyed) {
+        const p = this.video.play();
+        if (p && p.catch) p.catch(() => {});
+      }
+      this.danmakuEditWasPlaying = false;
+    });
     this.on(this.danmakuInput, "keydown", (ev) => {
       if (ev.key === "Enter") { ev.preventDefault(); this.submitDanmaku(); }
       else if (ev.key === "Escape") { this.danmakuInput.blur(); }
@@ -2312,6 +2338,9 @@ class PlayerPage {
     if (this.danmaku.count === 0) { toast("当前剧集不支持弹幕发送的说"); return; }
     this.danmaku.addLocal(text);
     this.danmakuInput.value = "";
+    if (this.prefs.pauseOnDanmakuEdit) {
+      try { this.danmakuInput.blur(); } catch (_) {}
+    }
     toast("已作为本地弹幕显示（不会上传）");
     this.log("danmaku send", text);
   }
@@ -3102,6 +3131,7 @@ class PlayerPage {
             onInput: (v) => apply({ duration: v }),
           }),
           switchRow("跟随视频倍速", "倍速播放时弹幕同步加快", c.followSpeed, (v) => { apply({ followSpeed: v }); }),
+          switchRow("编辑弹幕时暂停", "聚焦弹幕输入框时暂停播放，输入完成后恢复", this.prefs.pauseOnDanmakuEdit, (v) => { this.prefs.pauseOnDanmakuEdit = v; kpSavePrefs(this.prefs); }),
           sliderTile({
             label: "时间校准", min: -10, max: 10, step: 0.5, value: c.timeOffset,
             format: (v) => (v > 0 ? "+" : "") + Number(v).toFixed(1) + " 秒",

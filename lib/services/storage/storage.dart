@@ -23,6 +23,9 @@ class SettingsKeys {
   static const enableBangumiProxy =
       SettingKey<bool>('enableBangumiProxy', false);
   static const enableGitProxy = SettingKey<bool>('enableGitProxy', false);
+  static const rulesMirror = SettingKey<String>('rulesMirror', '');
+  static const ruleRepositoryUrl =
+      SettingKey<String>('ruleRepositoryUrl', '');
   static const bangumiSyncEnable = SettingKey<bool>('bangumiSyncEnable', false);
   static const bangumiAccessToken =
       SettingKey<String>('bangumiAccessToken', '');

@@ -5,8 +5,11 @@ import 'package:path/path.dart' as p;
 
 import 'package:kazumi_web/plugins/plugins.dart';
 import 'package:kazumi_web/request/config/api_endpoints.dart';
+import 'package:kazumi_web/request/config/rules_repository_config.dart';
 import 'package:kazumi_web/request/core/dio_factory.dart';
 import 'package:kazumi_web/services/logging/logger.dart';
+import 'package:kazumi_web/services/network/rules_mirror.dart';
+import 'package:kazumi_web/services/storage/storage.dart';
 
 /// 规则注册表：加载/保存本地规则，并从 KazumiRules 仓库安装。
 ///
@@ -63,29 +66,78 @@ class PluginRegistry {
     return null;
   }
 
+  /// 空字符串代表官方仓库。
+  String get ruleRepository =>
+      GStorage.getSetting(SettingsKeys.ruleRepositoryUrl);
+
+  /// 切换规则仓库；返回是否发生变化。格式错误时抛出 [FormatException]。
+  Future<bool> setRuleRepository(String input) async {
+    final repository = RulesRepositoryConfig.normalizeForStorage(input);
+    if (repository == ruleRepository) return false;
+    await GStorage.putSetting(SettingsKeys.ruleRepositoryUrl, repository);
+    KazumiLogger().i(
+        'PluginRegistry: rule repository -> ${repository.isEmpty ? 'official' : repository}');
+    return true;
+  }
+
+  Uri _applyMirror(Uri uri) {
+    // 只对官方仓库套用镜像；自定义仓库与其它地址一律直连。
+    if (!uri.toString().startsWith(ApiEndpoints.pluginShop)) return uri;
+    final mirror = RulesMirror.current;
+    final suffix = uri.toString().substring(ApiEndpoints.pluginShop.length);
+    return switch (mirror) {
+      RulesMirror.direct => uri,
+      RulesMirror.ghProxy =>
+        Uri.parse(ApiEndpoints.ghProxyMirror + uri.toString()),
+      RulesMirror.ghfast =>
+        Uri.parse(ApiEndpoints.ghfastMirror + uri.toString()),
+      RulesMirror.gitcode =>
+        Uri.parse(ApiEndpoints.gitcodeMirror + suffix),
+    };
+  }
+
+  Uri catalogUri() =>
+      _applyMirror(RulesRepositoryConfig.catalogUri(ruleRepository));
+
+  Uri ruleUri(String name) =>
+      _applyMirror(RulesRepositoryConfig.ruleUri(ruleRepository, name));
+
   /// 规则仓库目录（index.json），返回原始条目列表。
+  ///
+  /// 损坏条目会被跳过；如果整个目录没有任何有效条目则视为错误。
   Future<List<Map<String, dynamic>>> fetchCatalog() async {
-    final response = await DioFactory.rulesRepoDio
-        .get<String>('${ApiEndpoints.pluginShop}index.json');
+    final response =
+        await DioFactory.rulesRepoDio.get<String>(catalogUri().toString());
     final raw = jsonDecode(response.data ?? '[]');
     if (raw is! List) {
       throw const FormatException('rule catalog root must be a JSON array');
     }
-    return [
-      for (final item in raw)
-        if (item is Map) Map<String, dynamic>.from(item)
-    ];
+    final items = <Map<String, dynamic>>[];
+    for (final item in raw) {
+      if (item is! Map) continue;
+      final map = Map<String, dynamic>.from(item);
+      if (map['name'] is String &&
+          (map['name'] as String).trim().isNotEmpty &&
+          map['version'] != null) {
+        items.add(map);
+      }
+    }
+    if (raw.isNotEmpty && items.isEmpty) {
+      throw const FormatException('rule catalog contains no valid items');
+    }
+    return items;
   }
 
   /// 从规则仓库安装（或更新）一条规则。
   Future<Plugin> installFromShop(String name) async {
-    final response = await DioFactory.rulesRepoDio
-        .get<String>('${ApiEndpoints.pluginShop}$name.json');
+    final response =
+        await DioFactory.rulesRepoDio.get<String>(ruleUri(name).toString());
     final raw = jsonDecode(response.data ?? '{}');
     if (raw is! Map) {
       throw FormatException('rule $name must be a JSON object');
     }
     final plugin = Plugin.fromJson(Map<String, dynamic>.from(raw));
+    _ensureCompatible(plugin);
     plugins.removeWhere((existing) => existing.name == plugin.name);
     plugins.add(plugin);
     await save();
@@ -108,11 +160,19 @@ class PluginRegistry {
     if (plugin.name.isEmpty) {
       throw const FormatException('规则缺少 name 字段');
     }
+    _ensureCompatible(plugin);
     plugins.removeWhere((existing) => existing.name == plugin.name);
     plugins.add(plugin);
     await save();
     KazumiLogger().i('PluginRegistry: imported rule ${plugin.name}');
     return plugin;
+  }
+
+  void _ensureCompatible(Plugin plugin) {
+    if (plugin.requiresNewerClient) {
+      throw FormatException(
+          '规则 ${plugin.name} 需要更高的客户端版本（API ${plugin.api} > ${ApiEndpoints.apiLevel}）');
+    }
   }
 
   /// 从任意 URL 拉取并导入规则 JSON。

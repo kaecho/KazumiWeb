@@ -60,6 +60,25 @@
 
 **部署注意**：服务器 `/opt/kazumiweb/docker-compose.yml` 增加 `./web:/app/web:ro`，前端改完只需同步 `web/`，无需重建镜像；镜像内置的旧前端保留用于回滚。
 
+### 6. 同步上游 Kazumi v2.4.0–v2.5.1 的 Web 相关改动
+
+上游在 2026-10-14（v2.3.9）之后到 2026-12-25 的改动中，桌面端专属的下载、同步、投屏、系统托盘、更新器、Anime4K、WebDAV、一起看等没有搬；与 Web 版直接相关的部分已经同步：
+
+- **规则 API level 10**：`apiLevel` 从 8 升到 10；补齐 v2.3.9 的 API 规则 `sourceTemplate`（详情页地址模板）和验证码收割结果解析接口；`RuleEngine` 在 XPath 搜索返回 403/429/503 验证页时直接识别为 `CaptchaRequiredException`。
+- **验证码流程**：同步上游的验证码收尾逻辑（收割页面 HTML、保存 Cookie 与 WebView User-Agent、取消/成功竞态处理），后续规则请求使用验证时的 User-Agent，避免清除 Cookie 后仍被判定为挑战页。Web 端目前仍会在验证后重新检索一次，结果解析接口已具备但未改变 UI 流程。
+- **自定义规则仓库**：新增 `RulesRepositoryConfig` 与 `/api/settings` 的 `ruleRepositoryUrl`，支持填写任意以 `/` 或 `index.json` 结尾的 HTTP(S) 仓库；规则仓库页可查看/修改当前仓库，且仍保留“只添加信任仓库”的提示。
+- **规则仓库镜像可选**：新增 `RulesMirror` 与 `/api/settings` 的 `rulesMirror`，支持 `直连 / gh-proxy / ghfast / GitCode`；镜像只作用于官方仓库，自定义仓库始终直连。旧的 `enableGitProxy` 布尔开关继续兼容，默认回退为 GitCode。
+- **规则目录健壮性**：跳过损坏的目录条目；安装/导入时拒绝 `api` 高于客户端 API level 的规则。
+- **Linux WebView 迁移**：`desktop_webview_window` → `webkit_webview`，修复无头 Linux 下懒加载播放器不触发的问题；Linux/macOS/Windows 统一嗅探 `fetch`/XHR 返回的 m3u8，并记录请求方法。
+- **POST m3u8**：当播放列表来自非 GET 请求时，把已绝对化 URI 的 m3u8 写入临时文件；server 读到后存入代理会话并直接提供给浏览器，解决无法用 URL 重放请求的问题。
+- **M3U8 fMP4 / 字节范围 / 分离音轨**：同步 `M3u8Parser` 的 `EXT-X-MAP`、`EXT-X-BYTERANGE`、`EXT-X-MEDIA` 解析；Web 代理重写时保留初始化段、字节范围与分离音轨 URI，并透传浏览器 Range 请求。
+- **集数 URL**：保留路径尾斜杠用于实际请求，新增 `episodeUrlKey` 用于身份比较，避免同一集因尾斜杠产生两个 key。
+- **播放器**：新增「编辑弹幕时暂停」设置（移动端默认开启、桌面端默认关闭），聚焦弹幕输入框时暂停、失焦/发送后恢复；播放页其余选集/评论/进度预览布局已在前一版本对齐。
+- **我的页**：新增「近 7 天观看」柱状图；`LibraryStore` 为每条观看进度记录 `updatedAt`，旧数据没有该字段时跳过。
+- **版本**：`pubspec.yaml` 与 `/api/about` 升到 `0.3.0`。
+
+**未搬运**：Bangumi 个人评分/收藏同步重做（需要账号级兴趣存储与 ECH 网络层）、WebDAV 多认证头、规则页/同步设置页的 M3 Expressive 重设计、下载 fMP4、Anime4K、投屏、一起看、系统托盘、自动更新、深链。Web 版没有对应后端或内核，保留为已知差异。
+
 ## 部署
 
 目标：`huhawei-sg` 的 `/opt/kazumiweb`，通过 Cloudflare Tunnel 暴露为 `https://kazumi.818999.xyz`。部署文件在服务器 `/opt/kazumiweb/`（`docker-compose.yml` + `.env` + `data/`），不在本仓库。
