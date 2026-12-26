@@ -212,7 +212,7 @@ git diff <old-tag>..<new-tag> -- lib/plugins lib/services/plugin \
 差异搬运后重跑 `flutter analyze` 即可发现签名级适配点。以下文件是有意的裁剪或替身，文件头有注明，同步时跳过：
 `services/storage/storage.dart`、`utils/constants.dart`、`request/core/network_config.dart`、`webview/video/video_webview_controller.dart`。
 
-当前 fork 已跟进到上游 v2.5.1 的 Web 相关改动：规则 API level 10、自定义规则仓库/镜像、验证码收割、webkit_webview 懒加载嗅探与 POST m3u8、fMP4 HLS（`EXT-X-MAP`/字节范围/分离音轨）、集数 URL 兼容和播放器弹幕编辑暂停。新增的 `request/config/rules_repository_config.dart`、`services/network/rules_mirror.dart`、`utils/async_single_flight.dart` 也按上游同路径搬运。
+当前 fork 已跟进到上游 v2.5.1 的 Web 相关改动：规则 API level 10、自定义规则仓库/镜像、验证码收割、webkit_webview 懒加载嗅探与 POST m3u8、fMP4 HLS（`EXT-X-MAP`/字节范围/分离音轨）、集数 URL 兼容和播放器弹幕编辑暂停。另见 `FORK_NOTES.md` 第 7 节：Kazumi 镜像搜索、按显示尺寸请求 Bangumi 海报、图片占位/淡入和首页信息流去重加载。新增的 `request/config/rules_repository_config.dart`、`services/network/rules_mirror.dart`、`utils/async_single_flight.dart` 也按上游同路径搬运。
 
 `dio` 必须与上游 `pubspec.lock` 锁定同一版本，否则拷贝代码中的 `switch` 会因枚举不穷尽而编译失败。
 

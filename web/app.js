@@ -521,10 +521,11 @@ function toast(msg) {
 }
 
 // 滚到底自动加载；容器脱离 DOM 时自动解绑
-function onScrollBottom(anchor, fn) {
+function onScrollBottom(anchor, fn, margin) {
+  const threshold = margin || 240;
   const onScroll = () => {
     const doc = document.documentElement;
-    if (window.innerHeight + window.scrollY >= doc.scrollHeight - 240) fn();
+    if (window.innerHeight + window.scrollY >= doc.scrollHeight - threshold) fn();
   };
   window.addEventListener("scroll", onScroll, { passive: true });
   const observer = new MutationObserver(() => {
@@ -545,22 +546,85 @@ function setImageMirror(v) {
   APP_SETTINGS.imageMirror = !!v;
   localStorage.setItem("webImageMirror", v ? "1" : "0");
 }
-function bangumiImageUrl(src) {
-  if (!src || !APP_SETTINGS.imageMirror) return src || "";
+function isBangumiCover(src) {
+  try {
+    const u = new URL(src);
+    return u.host === "lain.bgm.tv" && u.pathname.includes("/pic/cover/");
+  } catch (_) { return false; }
+}
+// Bangumi 的 /r/<width>/ 是官方缩放端点；卡片按显示宽度请求合适尺寸，
+// 避免每个卡片都下载 1366x1948 的原图（慢、占内存、首屏出现大片灰块）。
+function bangumiImageVariant(src, width) {
+  if (!src || !width) return src || "";
+  try {
+    const u = new URL(src);
+    if (u.host !== "lain.bgm.tv" || !u.pathname.includes("/pic/cover/")) return src;
+    let path = u.pathname;
+    if (/^\/r\/\d+(?:x\d+)?\//.test(path)) {
+      path = path.replace(/^\/r\/\d+(?:x\d+)?\//, `/r/${width}/`);
+    } else {
+      path = `/r/${width}${path}`;
+    }
+    return `${u.origin}${path}${u.search}`;
+  } catch (_) { return src; }
+}
+function bangumiImageUrl(src, width) {
+  if (!src) return "";
+  const resized = bangumiImageVariant(src, width);
+  if (!APP_SETTINGS.imageMirror) return resized;
   let u;
-  try { u = new URL(src); } catch (_) { return src; }
-  if (u.protocol !== "http:" && u.protocol !== "https:") return src;
+  try { u = new URL(resized); } catch (_) { return resized; }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return resized;
   const seg = u.pathname.split("/").filter(Boolean);
   const isApiImage = u.host === "api.bgm.tv" && seg.length === 4 && seg[0] === "v0" && seg[3] === "image"
     && ["subjects", "characters", "persons"].includes(seg[1]) && /^\d+$/.test(seg[2]);
-  if (u.host !== "lain.bgm.tv" && !isApiImage) return src;
+  if (u.host !== "lain.bgm.tv" && !isApiImage) return resized;
   const q = new URLSearchParams({ url: u.host + u.pathname + u.search });
-  if (/\.gif$/i.test(u.pathname)) q.set("n", "-1");
+  if (/\.gif$/i.test(u.pathname)) {
+    q.set("n", "-1");
+  } else {
+    q.set("output", "webp");
+    q.set("q", "88");
+  }
   return "https://wsrv.nl/?" + q.toString();
 }
-function coverImg(src, cls, eager) {
-  const img = el("img", { class: cls || "", loading: eager ? "eager" : "lazy", referrerpolicy: "no-referrer", alt: "" });
-  if (src) img.src = bangumiImageUrl(src);
+// 对应上游 NetworkImgLayer：按显示尺寸解码、占位、淡入；加载失败时回退
+// 到直连图片（wsrv.nl 不可用时至少还能显示），再失败则保留占位背景。
+function coverImg(src, cls, eager, highRes) {
+  const img = el("img", {
+    class: (cls || "") + " img-fade",
+    loading: eager ? "eager" : "lazy",
+    decoding: "async",
+    fetchpriority: eager ? "high" : "low",
+    referrerpolicy: "no-referrer",
+    alt: "",
+  });
+  if (!src) return img;
+  const cover = isBangumiCover(src);
+  const direct = bangumiImageVariant(src, highRes ? null : 600);
+  img.addEventListener("load", () => {
+    img.classList.remove("is-loading");
+    img.classList.add("is-loaded");
+  });
+  img.addEventListener("error", () => {
+    if (img.dataset.fallbackTried !== "1") {
+      img.dataset.fallbackTried = "1";
+      img.removeAttribute("srcset");
+      img.src = direct;
+      return;
+    }
+    img.classList.remove("is-loading");
+    img.classList.add("is-error");
+  });
+  img.classList.add("is-loading");
+  if (cover && !highRes) {
+    const widths = [200, 400, 600, 800];
+    img.srcset = widths.map((w) => `${bangumiImageUrl(src, w)} ${w}w`).join(", ");
+    img.sizes = /\bcover\b/.test(cls || "")
+      ? "120px"
+      : "(min-width: 840px) 240px, (min-width: 600px) 200px, 33vw";
+  }
+  img.src = bangumiImageUrl(src, highRes ? undefined : 600);
   return img;
 }
 function bestBangumiImage(images) {
@@ -654,11 +718,11 @@ async function renderHome(params) {
 // 推荐（popular_page.dart）
 // ============================================================
 const POPULAR_TAGS = ["日常", "原创", "校园", "搞笑", "奇幻", "百合", "恋爱", "悬疑", "热血", "后宫", "机战"];
-const POPULAR_STATE = { tag: "", items: [], loading: false, exhausted: false, epoch: 0 };
+const POPULAR_STATE = { tag: "", items: [], loading: false, exhausted: false, epoch: 0, offset: 0 };
 
-function buildPosterCard(item) {
+function buildPosterCard(item, eager) {
   return el("div", { class: "poster-card sl", onclick: () => go("/bangumi", { id: String(item.id) }) },
-    coverImg(bestBangumiImage(item.images)),
+    coverImg(bestBangumiImage(item.images), "", !!eager),
     el("div", { class: "name" }, item.nameCn || item.name));
 }
 
@@ -714,13 +778,16 @@ async function renderTabPopular(container) {
       }));
       return;
     }
-    for (; rendered < POPULAR_STATE.items.length; rendered++) grid.append(buildPosterCard(POPULAR_STATE.items[rendered]));
+    for (; rendered < POPULAR_STATE.items.length; rendered++) {
+      grid.append(buildPosterCard(POPULAR_STATE.items[rendered], rendered < 6));
+    }
   }
 
   async function loadMore(reset) {
     if (POPULAR_STATE.loading) return;
     if (reset) {
       POPULAR_STATE.items = [];
+      POPULAR_STATE.offset = 0;
       POPULAR_STATE.exhausted = false;
       grid.innerHTML = "";
       rendered = 0;
@@ -732,13 +799,21 @@ async function renderTabPopular(container) {
     try {
       const url = POPULAR_STATE.tag
         ? "/api/popular?tag=" + encodeURIComponent(POPULAR_STATE.tag)
-        : "/api/popular?offset=" + POPULAR_STATE.items.length;
+        : "/api/popular?offset=" + POPULAR_STATE.offset;
       const data = await fetchJson(url);
       if (POPULAR_STATE.epoch !== myEpoch) return;
-      const items = data.items || [];
-      POPULAR_STATE.items = POPULAR_STATE.items.concat(items);
+      const rawItems = data.items || [];
+      if (!POPULAR_STATE.tag) POPULAR_STATE.offset += rawItems.length;
+      // 官方 PopularController 会按 id 去重；翻页 offset 仍按上游消耗条数推进。
+      const existing = new Set(POPULAR_STATE.items.map((it) => it.id));
+      const fresh = rawItems.filter((it) => {
+        if (existing.has(it.id)) return false;
+        existing.add(it.id);
+        return true;
+      });
+      POPULAR_STATE.items = POPULAR_STATE.items.concat(fresh);
       // tag 模式后端是一次性返回（rank 随机），不再续翻
-      if (POPULAR_STATE.tag || !items.length) POPULAR_STATE.exhausted = true;
+      if (POPULAR_STATE.tag || !rawItems.length) POPULAR_STATE.exhausted = true;
     } catch (e) {
       if (POPULAR_STATE.epoch !== myEpoch) return;
       if (!POPULAR_STATE.items.length) {
@@ -754,12 +829,12 @@ async function renderTabPopular(container) {
     renderItems();
     // 首屏没填满就不会有 scroll 事件，主动再拉一页
     if (grid.isConnected && !POPULAR_STATE.exhausted &&
-        document.documentElement.scrollHeight <= window.innerHeight + 240) {
+        document.documentElement.scrollHeight <= window.innerHeight + 320) {
       loadMore(false);
     }
   }
 
-  onScrollBottom(grid, () => loadMore(false));
+  onScrollBottom(grid, () => loadMore(false), 320);
   await loadMore(true);
 }
 
@@ -1791,7 +1866,7 @@ async function renderBangumiDetail(params) {
   // Hero：SliverAppBar.medium 的模糊封面背景 + BangumiInfoCardV
   const cover = bestBangumiImage(bangumi.images);
   const hero = el("div", { class: "hero" });
-  if (cover) hero.append(coverImg(cover, "hero-bg", true));
+  if (cover) hero.append(coverImg(cover, "hero-bg", true, true));
   hero.append(el("div", { class: "hero-leading" }, iconBtn("arrow_back", { label: "返回", cls: "is-overlay", onclick: () => history.back() })));
   const moreBtn = iconBtn("more_horiz", { label: "更多操作", cls: "is-overlay" });
   moreBtn.addEventListener("click", () => openMenu(moreBtn, [
@@ -1847,7 +1922,7 @@ async function renderBangumiDetail(params) {
   hero.append(el("div", { class: "hero-inner" },
     el("div", { class: "hero-title" }, bangumi.nameCn || bangumi.name),
     el("div", { class: "hero-row" },
-      coverImg(cover, "hero-cover", true),
+      coverImg(cover, "hero-cover", true, true),
       el("div", { class: "hero-meta" }, heroInfoCol, collectBtn))));
   page.append(hero);
 
@@ -2057,7 +2132,7 @@ function openCharacterSheet(ch) {
       cnName ? el("div", { class: "char-orig" }, c.name) : null,
       actors ? el("div", { class: "char-cv" }, "声优 · " + actors) : null);
     const top = el("div", { class: "char-top" });
-    if (c.image) top.append(coverImg(c.image, "char-portrait", true));
+    if (c.image) top.append(coverImg(c.image, "char-portrait", true, true));
     top.append(profile);
     body.append(top);
 

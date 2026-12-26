@@ -79,6 +79,14 @@
 
 **未搬运**：Bangumi 个人评分/收藏同步重做（需要账号级兴趣存储与 ECH 网络层）、WebDAV 多认证头、规则页/同步设置页的 M3 Expressive 重设计、下载 fMP4、Anime4K、投屏、一起看、系统托盘、自动更新、深链。Web 版没有对应后端或内核，保留为已知差异。
 
+### 7. 镜像搜索与图片加载优化（2026-12-26）
+
+- **镜像搜索**：配置 `KAZUMI_APPID` / `KAZUMI_KEY` 后，`/api/bangumi/search` 支持按官方签名（`X-AppId` / `X-Timestamp` / `X-Signature`）调用 `api.kazumi.fyi/v0/search/subjects`。实测镜像搜索索引对关键词返回结果较少（如“孤独摇滚”5 条，next 为 19 条），且会忽略标签/日期/星期/评分等筛选；因此默认仍以 next 为主：开启「Bangumi 镜像」且无显式筛选时优先镜像，next 失败或为空时用镜像兜底，显式筛选继续走 next 后过滤。
+- **图片分辨率**：Bangumi 的 `images.large` 是原图，但不是所有条目都有高分辨率（老条目本身只有 480px 左右）。Web 端卡片改为按显示尺寸请求 Bangumi 官方缩放端点 `/r/<width>/`，通过 `srcset` 提供 200/400/600/800w，详情页和角色图保留原图；wsrv.nl 镜像同时转 WebP 压缩。
+- **图片加载体验**：对应上游 `NetworkImgLayer` 的占位/淡入：`loading=lazy`、`decoding=async`、首屏前 6 张 `eager`、 shimmer 占位、加载完成淡入；wsrv.nl 失败时自动回退直连图片，再失败保留占位背景。
+- **首页信息流**：沿用上游 PopularPage 的“距离底部约 200px 加载下一页”策略（Web 设为 320px 提前量），翻页按上游消耗条数推进 offset、按 id 去重；首屏未填满时主动续拉一页。
+- **版本**：`pubspec.yaml` 与 `/api/about` 升到 `0.3.1`。
+
 ## 部署
 
 目标：`huhawei-sg` 的 `/opt/kazumiweb`，通过 Cloudflare Tunnel 暴露为 `https://kazumi.818999.xyz`。部署文件在服务器 `/opt/kazumiweb/`（`docker-compose.yml` + `.env` + `data/`），不在本仓库。

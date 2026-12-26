@@ -1613,3 +1613,18 @@ html.player-mode .sheet { max-height: 88dvh; }
 @media (prefers-reduced-motion: reduce) {
   .kp-top, .kp-bottom, .kp-panel, .kp-backdrop, .kp-scrim, .kp-hud { transition-duration: .01ms !important; }
 }
+
+/* 图片加载：占位 shimmer + 淡入；hero-bg 有自己的模糊/透明度，不参与淡入动画 */
+img.img-fade {
+  background: linear-gradient(110deg, var(--surface-container-high) 8%, var(--surface-container-highest) 18%, var(--surface-container-high) 33%);
+  background-size: 200% 100%;
+  animation: img-shimmer 1.4s linear infinite;
+}
+img.img-fade.is-loaded:not(.hero-bg) { animation: img-fade-in 0.22s ease both; }
+img.img-fade.hero-bg.is-loaded { animation: none; }
+img.img-fade.is-error { animation: none; opacity: 0.35; }
+@keyframes img-shimmer { to { background-position-x: -200%; } }
+@keyframes img-fade-in { from { opacity: 0.3; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  img.img-fade { animation: none; }
+}

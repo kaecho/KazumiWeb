@@ -4,6 +4,8 @@ import 'dart:math';
 
 import 'package:kazumi_web/logger.dart';
 import 'package:kazumi_web/services/storage/storage.dart';
+import 'package:kazumi_web/utils/bangumi_mirror_credentials.dart';
+import 'package:kazumi_web/utils/crypto.dart';
 
 /// Bangumi 公开数据服务：sidecar 直连 bgm.tv（或 Kazumi 镜像后端），
 /// 不经过宿主 Host API——这些不是宿主独有能力。
@@ -13,6 +15,8 @@ import 'package:kazumi_web/services/storage/storage.dart';
 /// next.bgm.tv 的请求改发到 api.kazumi.fyi 同路径；popular 与季节时间表
 /// 走镜像专用端点。
 class BangumiService {
+  static bool _mirrorSearchLogged = false;
+
   BangumiService() : _client = HttpClient() {
     _client.connectionTimeout = const Duration(seconds: 10);
     // 与 network_config 同理：缩短 keep-alive 空闲期，避免复用被
@@ -225,9 +229,38 @@ class BangumiService {
     }
     final body =
         jsonEncode({'keyword': keyword, 'sort': sort, 'filter': filter});
+    final v0Filter = <String, dynamic>{
+      'type': [2],
+      'tag': tags,
+      'rank': hasRank
+          ? numFilter(rankMin, rankMax, (v) => '${v.round()}')
+          : (sort == 'rank' ? ['>0', '<=99999'] : ['>=0', '<=99999']),
+      'nsfw': false,
+    };
+    if (airDate != null && airDate.length == 2) {
+      v0Filter['air_date'] = ['>=${airDate[0]}', '<${airDate[1]}'];
+    }
+    if (hasScore) {
+      v0Filter['rating'] =
+          numFilter(scoreMin, scoreMax, (v) => v.toStringAsFixed(1));
+    }
+    if (weekdays.isNotEmpty) {
+      v0Filter['air_weekday'] = weekdays.toSet().toList()..sort();
+    }
+    final v0Body =
+        jsonEncode({'keyword': keyword, 'sort': sort, 'filter': v0Filter});
     final needsPostFilter = hasScore ||
         (airDate != null && airDate.length == 2) ||
         weekdays.isNotEmpty;
+    final explicitFilters = tags.isNotEmpty ||
+        hasRank ||
+        airDate != null ||
+        hasScore ||
+        weekdays.isNotEmpty;
+    final canUseMirror =
+        (bangumiMirrorCredentials['id'] ?? '').isNotEmpty &&
+            (bangumiMirrorCredentials['value'] ?? '').isNotEmpty;
+    final mirrorFirst = useMirror && canUseMirror && !explicitFilters;
 
     List<Map<String, dynamic>> applyPostFilter(
         List<Map<String, dynamic>> list) {
@@ -253,6 +286,31 @@ class BangumiService {
         out = out.where((it) => set.contains(it['airWeekday'])).toList();
       }
       return out;
+    }
+
+    Future<Map<String, dynamic>?> tryMirrorSearch() async {
+      if (!canUseMirror || explicitFilters) return null;
+      try {
+        final data = await _postMirrorSearch(v0Body, offset: offset);
+        final raw = data['data'] as List? ?? [];
+        if (!_mirrorSearchLogged) {
+          _mirrorSearchLogged = true;
+          logInfo('BangumiService: Kazumi mirror search enabled');
+        }
+        return {
+          'items': _mapItems(raw),
+          'rawCount': raw.length,
+          'hasMore': raw.length == 20,
+        };
+      } catch (e) {
+        logWarn('BangumiService: mirror search failed', e);
+        return null;
+      }
+    }
+
+    if (mirrorFirst) {
+      final mirrored = await tryMirrorSearch();
+      if (mirrored != null) return mirrored;
     }
 
     try {
@@ -284,29 +342,17 @@ class BangumiService {
         hasMore = true;
       }
       if (total != null && offset + consumed >= total) hasMore = false;
+      if (items.isEmpty && !mirrorFirst) {
+        final mirrored = await tryMirrorSearch();
+        if (mirrored != null) return mirrored;
+      }
       return {'items': items, 'rawCount': consumed, 'hasMore': hasMore};
     } catch (e) {
       logWarn('BangumiService: next search failed, falling back to v0', e);
-      final v0Filter = <String, dynamic>{
-        'type': [2],
-        'tag': tags,
-        'rank': hasRank
-            ? numFilter(rankMin, rankMax, (v) => '${v.round()}')
-            : (sort == 'rank' ? ['>0', '<=99999'] : ['>=0', '<=99999']),
-        'nsfw': false,
-      };
-      if (airDate != null && airDate.length == 2) {
-        v0Filter['air_date'] = ['>=${airDate[0]}', '<${airDate[1]}'];
+      if (!mirrorFirst) {
+        final mirrored = await tryMirrorSearch();
+        if (mirrored != null) return mirrored;
       }
-      if (hasScore) {
-        v0Filter['rating'] =
-            numFilter(scoreMin, scoreMax, (v) => v.toStringAsFixed(1));
-      }
-      if (weekdays.isNotEmpty) {
-        v0Filter['air_weekday'] = weekdays.toSet().toList()..sort();
-      }
-      final v0Body =
-          jsonEncode({'keyword': keyword, 'sort': sort, 'filter': v0Filter});
       final data = await _postJson(
           '$_v0Base/v0/search/subjects?limit=20&offset=$offset', v0Body);
       final raw = data['data'] as List? ?? [];
@@ -650,6 +696,36 @@ class BangumiService {
   Future<Map<String, dynamic>> _postJson(String url, String body) async =>
       await _requestJson('POST', url, body) as Map<String, dynamic>;
 
+  Future<Map<String, dynamic>> _postMirrorSearch(
+    String body, {
+    required int offset,
+  }) async {
+    final id = bangumiMirrorCredentials['id'] ?? '';
+    final key = bangumiMirrorCredentials['value'] ?? '';
+    if (id.isEmpty || key.isEmpty) {
+      throw StateError('missing Kazumi mirror credentials');
+    }
+    const path = '/v0/search/subjects';
+    final timestamp = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final signature = generateBangumiMirrorSearchSignature(
+      method: 'POST',
+      path: path,
+      body: body,
+      timestamp: timestamp,
+    );
+    final data = await _rawRequest(
+      'POST',
+      '$_mirrorDomain$path?limit=20&offset=$offset',
+      body,
+      headers: {
+        'X-AppId': id,
+        'X-Timestamp': '$timestamp',
+        'X-Signature': signature,
+      },
+    );
+    return data as Map<String, dynamic>;
+  }
+
   /// 镜像优先 + 官方回退：
   /// - useMirror 且 URL 属于官方域时，先把 host 换成镜像域请求；
   ///   失败（镜像不中继该端点时返回 401/404，或网络异常）则回退官方直连
@@ -717,7 +793,12 @@ class BangumiService {
   /// 瞬时连接层错误（TLS 握手被 RST、socket 中断）在实测中重试成功率
   /// 极高（网络对镜像域的直连质量存在间歇抖动），就地快速重试两次；
   /// HTTP 状态码错误是确定性结果，不重试。
-  Future<dynamic> _rawRequest(String method, String url, String? body) async {
+  Future<dynamic> _rawRequest(
+    String method,
+    String url,
+    String? body, {
+    Map<String, String> headers = const {},
+  }) async {
     Object? lastError;
     for (var attempt = 0; attempt < 3; attempt++) {
       if (attempt > 0) {
@@ -725,7 +806,7 @@ class BangumiService {
         await Future.delayed(Duration(milliseconds: 400 * attempt));
       }
       try {
-        return await _rawRequestOnce(method, url, body);
+        return await _rawRequestOnce(method, url, body, headers: headers);
       } on HandshakeException catch (e) {
         lastError = e;
       } on SocketException catch (e) {
@@ -740,10 +821,14 @@ class BangumiService {
   }
 
   Future<dynamic> _rawRequestOnce(
-      String method, String url, String? body) async {
+      String method, String url, String? body,
+      {Map<String, String> headers = const {}}) async {
     final request = await _client.openUrl(method, Uri.parse(url));
     request.headers.set(HttpHeaders.userAgentHeader, _userAgent);
     request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+    for (final entry in headers.entries) {
+      request.headers.set(entry.key, entry.value);
+    }
     if (body != null) {
       request.headers.contentType =
           ContentType('application', 'json', charset: 'utf-8');
