@@ -92,8 +92,7 @@
 - **DM84 超时修复**：DM84 的播放页内嵌 `hhjx.hhplayer.com` iframe（ArtPlayer + hls.js），先 `POST /api/parse` 取 m3u8 再交给 hls.js。WebKitGTK 下 hls.js 启动后 WebKitWebProcess 会挂起/崩溃（本机 2.54 实测 SIGABRT，服务器 2.52 为超时），原脚本只嗅探 m3u8 XHR，等不到结果。`lib/webview/video/impl/video_webview_linux_impl.dart` 的 `blobScript` 增加 JSON 响应嗅探：从 JSON 中提取 m3u8/mp4 URL 立即回传 `playlistMessage`，并阻断该响应，阻止页面继续启动 hls.js；同时加固 fetch/XHR 嗅探（`arraybuffer` 解码、优先 `responseURL`、XHR `readystatechange` 阶段阻断后续处理器）。
 - **代理 gzip m3u8**：DM84 上游对 m3u8 返回 `content-encoding: gzip`，而代理为透传 Range 关闭了 `autoUncompress`，原逻辑把压缩字节按 UTF-8 解码成乱码。`lib/proxy/video_proxy_handler.dart` 现在显式请求 `Accept-Encoding: identity`，并对 m3u8 路径保留 gzip/deflate 兜底解压；新增 `test/video_proxy_gzip_test.dart` 回归。
 - **WebView 定时回收与崩溃恢复**：`VideoWebviewController` 新增 `onProcessTerminated` 广播流；`WebViewVideoSourceService` 改为懒创建 + 三种回收策略（默认空闲 5 分钟 / 20 次解析 / 存活 6 小时，可用 `KAZUMI_WEB_WEBVIEW_IDLE_RECYCLE_SECONDS`、`KAZUMI_WEB_WEBVIEW_MAX_RESOLVES`、`KAZUMI_WEB_WEBVIEW_MAX_AGE_SECONDS` 覆盖，非正值禁用对应策略），解析中进程终止会立即以 `VideoSourceNotFoundException('WebView process terminated')` 失败并回收，空闲崩溃也立即回收，下次解析重建；`webview.onLog` 接入 `KazumiLogger().d('WebView: ...')`。Linux impl 通过 `setOnWebProcessTerminatedCallback` 上报终止事件。新增 `test/webview_recycle_test.dart`（13 个用例）。
-- **DM84 时长变短修复**：DM84 的 m3u8 每 ~20s 就插一个 `#EXT-X-DISCONTINUITY`，整集被切成 68 个小组，没有占主导的“正片组”。`M3u8AdFilter` 原先把最长组当正片、其余当广告，删掉 263/442 个分片，29:28 的剧集在播放器里只剩 11:53。现在过滤器要求最长组至少占总时长 50% 才启用去广告，并限制单次最多删 35% 时长；经典“长正片组 + 短广告组”仍会过滤。新增 `test/m3u8_ad_filter_test.dart`（4 个用例）。
-- **版本**：`pubspec.yaml` 与 `/api/about` 升到 `0.3.3`。
+- **版本**：`pubspec.yaml` 与 `/api/about` 升到 `0.3.2`。
 
 ## 部署
 
