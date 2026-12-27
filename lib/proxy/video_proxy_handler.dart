@@ -155,6 +155,12 @@ class VideoProxyHandler {
           upstreamRequest.headers.set('range', range);
         }
         upstreamRequest.headers.set('accept', '*/*');
+        // autoUncompress=false 是为了让 Range 字节原样透传；但 HttpClient 默认
+        // 会带 Accept-Encoding: gzip，上游若压缩 m3u8/分片，未解压的字节会被
+        // 当成文本/媒体转发（DM84 的 m3u8 就被 gzip 过）。显式要求不压缩；
+        // m3u8 路径另有 gzip/deflate 兜底解压，防止上游忽略该头。
+        upstreamRequest.headers
+            .set(HttpHeaders.acceptEncodingHeader, 'identity');
 
         upstreamRequest.followRedirects = true;
         upstreamRequest.maxRedirects = 5;
@@ -196,8 +202,37 @@ class VideoProxyHandler {
     required String token,
   }) async {
     final bodyBytes = await _readAll(upstreamResponse);
-    final bodyText = utf8.decode(bodyBytes, allowMalformed: true);
+    final decodedBytes = _decodeContentEncoding(
+      bodyBytes,
+      upstreamResponse.headers.value(HttpHeaders.contentEncodingHeader),
+    );
+    final bodyText = utf8.decode(decodedBytes, allowMalformed: true);
     return _rewritePlaylistText(bodyText, targetUri, token);
+  }
+
+  /// 上游 m3u8 可能仍返回 gzip/deflate（即使请求了 identity）。不解压会把
+  /// 压缩字节按 UTF-8 解码成乱码，重写后的播放列表完全不可用。
+  Uint8List _decodeContentEncoding(Uint8List bytes, String? encoding) {
+    final normalized = encoding?.trim().toLowerCase();
+    if (normalized == null ||
+        normalized.isEmpty ||
+        normalized == 'identity') {
+      return bytes;
+    }
+    try {
+      if (normalized == 'gzip' || normalized == 'x-gzip') {
+        return Uint8List.fromList(gzip.decode(bytes));
+      }
+      if (normalized == 'deflate') {
+        return Uint8List.fromList(zlib.decode(bytes));
+      }
+    } catch (e) {
+      logWarn('VideoProxyHandler: failed to decode $normalized m3u8 body: $e');
+      return bytes;
+    }
+    logWarn(
+        'VideoProxyHandler: unsupported m3u8 content-encoding "$encoding"');
+    return bytes;
   }
 
   /// Media playlist 走"解析 + 广告过滤 + 重写"路径，浏览器拿到的是 clean m3u8。

@@ -47,6 +47,15 @@ abstract class VideoWebviewController<T> {
   // Stream to notify when the video source is loaded
   Stream<bool> get onVideoLoading => videoLoadingEventController.stream;
 
+  // Stream to notify when the web process behind the webview terminates
+  // (crash, OOM, or any other WebKit reason). Events carry no payload.
+  // The webview is unusable afterwards and must be disposed and recreated.
+  final StreamController<void> processTerminatedEventController =
+      StreamController<void>.broadcast();
+
+  Stream<void> get onProcessTerminated =>
+      processTerminatedEventController.stream;
+
   // Stream to notify video source URL when the video source is loaded
   // The first parameter is the video source URL and the second parameter is the video offset (start position)
   final StreamController<(String, int)> videoParserEventController =
@@ -99,6 +108,9 @@ abstract class VideoWebviewController<T> {
     }
     if (!videoParserEventController.isClosed) {
       videoParserEventController.close();
+    }
+    if (!processTerminatedEventController.isClosed) {
+      processTerminatedEventController.close();
     }
   }
 

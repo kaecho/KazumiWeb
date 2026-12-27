@@ -33,6 +33,15 @@ class VideoWebviewLinuxImpl extends VideoWebviewController<WebkitWebview> {
         ],
       ),
     );
+    webviewController!.setOnWebProcessTerminatedCallback((reason) {
+      KazumiLogger().w('WebView: web process terminated ($reason)');
+      if (!logEventController.isClosed) {
+        logEventController.add('Web process terminated: $reason');
+      }
+      if (!processTerminatedEventController.isClosed) {
+        processTerminatedEventController.add(null);
+      }
+    });
     bridgeInited = false;
     initEventController.add(true);
   }
@@ -200,47 +209,216 @@ class VideoWebviewLinuxImpl extends VideoWebviewController<WebkitWebview> {
     });
   """;
 
-  static const String blobScript = """
-    const _fetchMethods = new WeakMap();
-    const _fetch = window.fetch;
-    if (_fetch) {
+  // Runs at documentStart in every frame. Besides the original fetch/XHR
+  // sniffing, this also inspects JSON responses for direct media URLs and
+  // stops the page once a source is found.
+  //
+  // Why: some rules (e.g. DM84) embed a third-party player (hhplayer/ArtPlayer
+  // + hls.js) that resolves the stream through a JSON `/api/parse` call before
+  // handing it to hls.js. hls.js then drives the WebKitGTK web process into a
+  // hang/crash, so waiting for its m3u8 XHR never completes. Capturing the URL
+  // from the JSON response and blocking the page's follow-up work lets the
+  // native side unload the page before hls.js starts.
+  static const String blobScript = r"""
+    (function () {
+      var nativePost = function (message) {
+        try {
+          window.webkit.messageHandlers.msgToNative.postMessage(message);
+        } catch (e) {}
+      };
+
+      var resolved = false;
+
+      function postPlaylist(url, method, body) {
+        if (resolved) return;
+        resolved = true;
+        window.__kazumiResolved = true;
+        nativePost('playlistMessage:' + JSON.stringify({
+          url: String(url),
+          method: String(method || 'GET'),
+          body: body === undefined ? null : body
+        }));
+      }
+
+      function extractMediaUrls(value, depth) {
+        if (depth > 5 || value === null || value === undefined) return [];
+        if (typeof value === 'string') {
+          return /https?:\/\/[^\s"'<>]+?\.(?:m3u8|mp4)(?:[?#]|$)/i.test(value) ? [value] : [];
+        }
+        if (Array.isArray(value)) {
+          var arr = [];
+          for (var i = 0; i < value.length && arr.length === 0; i++) {
+            arr = extractMediaUrls(value[i], depth + 1);
+          }
+          return arr;
+        }
+        if (typeof value === 'object') {
+          var preferredKeys = ['url', 'playUrl', 'play_url', 'videoUrl', 'video_url', 'm3u8', 'm3u8Url', 'src', 'file', 'path', 'link'];
+          for (var k = 0; k < preferredKeys.length; k++) {
+            var key = preferredKeys[k];
+            if (Object.prototype.hasOwnProperty.call(value, key)) {
+              var preferred = extractMediaUrls(value[key], depth + 1);
+              if (preferred.length) return preferred;
+            }
+          }
+          var keys = Object.keys(value);
+          for (var j = 0; j < keys.length; j++) {
+            var found = extractMediaUrls(value[keys[j]], depth + 1);
+            if (found.length) return found;
+          }
+        }
+        return [];
+      }
+
+      function looksLikeM3u8(text) {
+        return typeof text === 'string' && text.trim().indexOf('#EXTM3U') === 0;
+      }
+
+      function handleText(url, method, text) {
+        if (resolved || typeof text !== 'string') return false;
+        var trimmed = text.trim();
+        if (looksLikeM3u8(trimmed)) {
+          postPlaylist(url, method, text);
+          return true;
+        }
+        if (trimmed.charAt(0) === '{' || trimmed.charAt(0) === '[') {
+          try {
+            var urls = extractMediaUrls(JSON.parse(trimmed), 0);
+            if (urls.length) {
+              postPlaylist(urls[0], 'GET', null);
+              return true;
+            }
+          } catch (e) {}
+        }
+        return false;
+      }
+
+      var fetchMethods = new WeakMap();
+      var fetchUrls = new WeakMap();
+      var nativeFetch = window.fetch;
+      if (nativeFetch) {
         window.fetch = function (input, init) {
-            const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
-            return _fetch.apply(window, arguments).then((response) => {
-                _fetchMethods.set(response, method);
-                return response;
-            });
-        };
-    }
-
-    function postPlaylist(url, method, body) {
-        window.webkit.messageHandlers.msgToNative.postMessage('playlistMessage:' + JSON.stringify({ url: String(url), method: String(method), body: body }));
-    }
-
-    const _r_text = window.Response.prototype.text;
-    window.Response.prototype.text = function () {
-        return new Promise((resolve, reject) => {
-            _r_text.call(this).then((text) => {
-                resolve(text);
-                if (text.trim().startsWith("#EXTM3U")) {
-                    postPlaylist(this.url, _fetchMethods.get(this) || 'GET', text);
-                }
-            }).catch(reject);
-        });
-    }
-
-    const _open = window.XMLHttpRequest.prototype.open;
-    window.XMLHttpRequest.prototype.open = function (...args) {
-        this.addEventListener("load", () => {
+          if (resolved) return new Promise(function () {});
+          var inputUrl = typeof input === 'string' ? input : (input && input.url) || '';
+          var method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+          return nativeFetch.apply(window, arguments).then(function (response) {
+            fetchMethods.set(response, method);
+            fetchUrls.set(response, inputUrl);
+            var contentType = '';
             try {
-                let content = this.responseText;
-                if (content.trim().startsWith("#EXTM3U")) {
-                    postPlaylist(args[1], args[0], content);
-                };
-            } catch { }
+              contentType = (response.headers && response.headers.get && response.headers.get('content-type')) || '';
+            } catch (e) {}
+            var isJson = contentType.toLowerCase().indexOf('json') >= 0;
+            var isM3u8 = /mpegurl|m3u8/i.test(contentType) ||
+              /\.m3u8(?:[?#]|$)/i.test(response.url || inputUrl || '');
+            if (!isJson && !isM3u8) return response;
+            var contentLength = -1;
+            try {
+              var cl = response.headers && response.headers.get && response.headers.get('content-length');
+              if (cl) contentLength = parseInt(cl, 10);
+            } catch (e) {}
+            if (contentLength > 2 * 1024 * 1024) return response;
+            var clone;
+            try {
+              clone = response.clone();
+            } catch (e) {
+              return response;
+            }
+            return clone.text().then(function (text) {
+              if (looksLikeM3u8(text)) {
+                if (!clone.__kazumiPosted) {
+                  clone.__kazumiPosted = true;
+                  postPlaylist(response.url || inputUrl, method, text);
+                }
+                return new Promise(function () {});
+              }
+              if (isJson) {
+                try {
+                  var urls = extractMediaUrls(JSON.parse(text), 0);
+                  if (urls.length) {
+                    postPlaylist(urls[0], 'GET', null);
+                    return new Promise(function () {});
+                  }
+                } catch (e) {}
+              }
+              return response;
+            }).catch(function () {
+              return response;
+            });
+          });
+        };
+      }
+
+      var nativeResponseText = window.Response && window.Response.prototype && window.Response.prototype.text;
+      if (nativeResponseText) {
+        window.Response.prototype.text = function () {
+          var self = this;
+          return new Promise(function (resolve, reject) {
+            nativeResponseText.call(self).then(function (text) {
+              if (looksLikeM3u8(text)) {
+                if (!self.__kazumiPosted) {
+                  self.__kazumiPosted = true;
+                  postPlaylist(self.url || fetchUrls.get(self) || '', fetchMethods.get(self) || 'GET', text);
+                }
+                return;
+              }
+              resolve(text);
+            }).catch(reject);
+          });
+        };
+      }
+
+      function handleXhrDone(xhr) {
+        if (resolved) return false;
+        try {
+          var responseType = xhr.responseType;
+          var text = '';
+          if (responseType === '' || responseType === 'text') {
+            text = xhr.responseText || '';
+          } else if (responseType === 'arraybuffer' && xhr.response) {
+            if (typeof TextDecoder !== 'undefined') {
+              text = new TextDecoder('utf-8').decode(new Uint8Array(xhr.response));
+            }
+          } else if (responseType === 'json') {
+            var jsonUrls = extractMediaUrls(xhr.response, 0);
+            if (jsonUrls.length) {
+              postPlaylist(jsonUrls[0], 'GET', null);
+              return true;
+            }
+            return false;
+          } else {
+            return false;
+          }
+          return handleText(xhr.responseURL || xhr.__kazumiUrl || '', xhr.__kazumiMethod || 'GET', text);
+        } catch (e) {
+          return false;
+        }
+      }
+
+      var nativeOpen = XMLHttpRequest.prototype.open;
+      XMLHttpRequest.prototype.open = function (method, url) {
+        var self = this;
+        self.__kazumiMethod = String(method || 'GET').toUpperCase();
+        self.__kazumiUrl = String(url || '');
+        self.addEventListener('readystatechange', function (event) {
+          if (self.readyState !== 4 || resolved) return;
+          if (handleXhrDone(self)) {
+            try { event.stopImmediatePropagation(); } catch (e) {}
+          }
         });
-        return _open.apply(this, args);
-    }
+        self.addEventListener('load', function () {
+          if (resolved) return;
+          handleXhrDone(self);
+        });
+        return nativeOpen.apply(this, arguments);
+      };
+
+      var nativeSend = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.send = function () {
+        if (resolved) return;
+        return nativeSend.apply(this, arguments);
+      };
+    })();
   """;
 
   Future<void> redirect2Blank() async {
