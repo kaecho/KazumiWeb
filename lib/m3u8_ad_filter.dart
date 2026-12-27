@@ -31,6 +31,20 @@ class M3u8AdFilter {
       if (d > maxDuration) maxDuration = d;
     }
 
+    // Only trust discontinuity groups as ad boundaries when one group clearly
+    // dominates the playlist (the actual programme). Some sources (e.g. DM84)
+    // insert #EXT-X-DISCONTINUITY every few segments, splitting the whole video
+    // into dozens of ~20s groups; treating the longest one as "main content"
+    // would classify the rest as ads and delete most of the episode
+    // (29:28 -> 11:53 in production).
+    final totalDuration = groupDurations.values.fold<double>(
+      0.0,
+      (sum, d) => sum + d,
+    );
+    if (totalDuration <= 0 || maxDuration < totalDuration * 0.5) {
+      return segments;
+    }
+
     // Identify ad groups
     final adGroups = <int>{};
     final sortedKeys = groups.keys.toList()..sort();
@@ -65,6 +79,14 @@ class M3u8AdFilter {
     }
 
     if (adGroups.isEmpty) return segments;
+
+    // Never remove a large share of the playlist: misclassified discontinuities
+    // must not eat the main content.
+    final adDuration = adGroups.fold<double>(
+      0.0,
+      (sum, groupId) => sum + (groupDurations[groupId] ?? 0.0),
+    );
+    if (adDuration > totalDuration * 0.35) return segments;
 
     // Remove ad segments
     return segments
