@@ -185,6 +185,7 @@ class DanmakuLayer {
     this.lastTime = -Infinity;
     this.cssWidth = 0;
     this.cssHeight = 0;
+    this.dpr = 0;
     this.rafId = null;
     this.lastTickAt = 0;
     this.resizeObs = new ResizeObserver(() => this.resize());
@@ -269,8 +270,10 @@ class DanmakuLayer {
     const w = Math.max(1, Math.round(rect.width));
     const h = Math.max(1, Math.round(rect.height));
     const dpr = Math.max(1, window.devicePixelRatio || 1);
+    if (w === this.cssWidth && h === this.cssHeight && dpr === this.dpr) return;
     this.cssWidth = w;
     this.cssHeight = h;
+    this.dpr = dpr;
     this.canvas.width = Math.round(w * dpr);
     this.canvas.height = Math.round(h * dpr);
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -366,7 +369,8 @@ class DanmakuLayer {
   update(dt) {
     if (!this.config.enabled || !this.filtered.length || !this.video) return;
     const now = this.time();
-    if (!isFinite(this.lastTime) || Math.abs(now - this.lastTime) > 1.2) {
+    const rate = Math.max(1, this.video.playbackRate || 1);
+    if (!isFinite(this.lastTime) || now < this.lastTime - 0.5 || now - this.lastTime > Math.max(1.5, rate * 1.2)) {
       this.resetToCurrent();
     }
     this.lastTime = now;
@@ -835,7 +839,15 @@ class PlayerPage {
     this.on(v, "playing", () => { this.hideBuffering(); this.updatePlayUI(); });
     this.on(v, "waiting", () => { if (this.ready && !this.video.paused) this.showBuffering(); });
     this.on(v, "canplay", () => this.hideBuffering());
-    this.on(v, "seeked", () => { this.updateProgressUI(); this.danmaku && this.danmaku.clear(); });
+    this.on(v, "seeked", () => {
+      this.updateProgressUI();
+      if (this.danmaku) {
+        const now = this.danmaku.time();
+        if (!isFinite(this.danmaku.lastTime) || Math.abs(now - this.danmaku.lastTime) > 1.0) {
+          this.danmaku.clear();
+        }
+      }
+    });
     this.on(v, "ended", () => this.onEnded());
     this.on(v, "error", () => this.onVideoError());
     this.on(v, "ratechange", () => this.updateSpeedUI());
@@ -1103,10 +1115,25 @@ class PlayerPage {
 
       (async () => {
         try {
-          if (looksHls && !nativeHlsSupported(video)) {
-            await ensureHlsLoaded();
-            if (settled) return;
-            const hls = new Hls({ enableWorker: true, lowLatencyMode: false });
+          let useHlsJs = false;
+          if (looksHls) {
+            try {
+              await ensureHlsLoaded();
+              if (settled || this.destroyed || (seq != null && seq !== this.switchSeq)) return;
+              useHlsJs = typeof Hls !== "undefined" && Hls.isSupported();
+            } catch (e) {
+              if (!nativeHlsSupported(video)) throw e;
+              this.log("hls", "hls.js load failed, fallback to native");
+            }
+          }
+          if (looksHls && useHlsJs) {
+            const hls = new Hls({
+              enableWorker: true,
+              lowLatencyMode: false,
+              maxBufferLength: 30,
+              maxMaxBufferLength: 60,
+              backBufferLength: 30,
+            });
             this.hls = hls;
             let netRetry = 0, mediaRetry = 0;
             hls.on(Hls.Events.ERROR, (_, info) => {
@@ -1125,6 +1152,7 @@ class PlayerPage {
             hls.loadSource(data.playUrl);
             hls.attachMedia(video);
           } else {
+            if (looksHls) this.log("hls", "using native hls");
             video.src = data.playUrl;
             video.load();
           }

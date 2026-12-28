@@ -105,6 +105,17 @@
 - **验证**：公开播放页 DM84 线路2 第12集（51:01）80s：虚拟分片 7 次，平均 2.0MB / 1.9s（约 1.1MB/s），0 次 waiting/stalled，每 10s 进度稳定推进 10s；线路1 第1集 50s：0 次 waiting，8.1s 起播后稳定。服务端虚拟分片 v1 起命中缓存 0~2ms。`flutter analyze` 通过；`flutter test --exclude-tags network` → 43 passed, 1 skipped（新增 8 个缓存/合并用例）。
 - **版本**：`pubspec.yaml` 与 `/api/about` 升到 `0.3.5`。
 
+### 10. 修复 DM84 播放跳片与弹幕频繁重载（2026-12-29）
+
+- **现象**：DM84 源播放时视频中间出现疑似缺失分片的跳变，弹幕也会清空后重新加载。
+- **根因**：`web/player.js` 的 `attachAndWait()` 原逻辑为 `if (looksHls && !nativeHlsSupported(video))`，优先走浏览器原生 `<video>` HLS 而非 `hls.js`。现代 Chromium（及带 `ManagedMediaSource` 的 Safari）对 `canPlayType("application/vnd.apple.mpegurl")` 返回 `"maybe"`，导致 DM84 的多轨 MPEG-TS 流被交给 Chromium 内置 `ManifestDemuxer`（以 MSE `sequence` 模式喂入 `ChunkDemuxer`），产生缓冲空洞并触发内部 `kSeek` 跳过区间（实测 DM84 第 11 集 `28032_e4160531` 必现 `650.39→651.75` 与 `680.56→684.15` 两次跳片；生产日志单集 `2580.1s` 仅播了 `2423s`）。四组对照实验确认与分片合并和 `#EXT-X-DISCONTINUITY` 无关。每次 >1.2s 的跳变会触发 `DanmakuLayer.update()` 的 `resetToCurrent()` 清空屏幕弹幕并重载；此外 `seeked` 无条件 `clear()`、`resize()` 在尺寸未变时也会清空弹幕。
+- **修复**（`web/player.js`）：
+  - `attachAndWait()` 改为在 `Hls.isSupported()` 为真时优先使用 `hls.js`（并限制 `maxBufferLength: 30`、`maxMaxBufferLength: 60`、`backBufferLength: 30`，与服务端 `index+1` 预取缓存对齐），仅在不支持 MSE/MMS 或 `hls.min.js` 加载失败时回退原生 HLS；补充 `await ensureHlsLoaded()` 后的生命周期守卫。
+  - `DanmakuLayer.resize()` 在 `(cssWidth, cssHeight, dpr)` 未变化时直接返回。
+  - `DanmakuLayer.update()` 的前向跳变阈值按 `playbackRate` 缩放（`Math.max(1.5, rate * 1.2)`，回退阈值 `0.5s`）。
+  - `seeked` 事件仅在时间差超过 `1.0s` 或 `lastTime` 非有限值时调用 `danmaku.clear()`。
+- **验证**：`node --check web/player.js` 通过；同步 `web/` 到 `huhawei-sg`（免重建镜像，`player.js` 为 `no-cache`），本地/服务器/容器 HTTP 三端 SHA-256 一致。真实 Chromium 访问线上验证：DM84 第 11 集（`t=648..686`）、第 12 集（`t=292..326`，跨 `disc=14..15` PTS 不连续点）均走 `hls.js`（`maxAhead` 约 69~70s），0 次跳变、0 次 `waiting`、0 次 `DANMAKU_RESET`、0 丢帧；服务端稳态分片缓存命中 0~2ms。禁用 MSE/MMS 后正确回退原生 HLS 并正常推进播放。
+
 ## 部署
 
 目标：`huhawei-sg` 的 `/opt/kazumiweb`，通过 Cloudflare Tunnel 暴露为 `https://kazumi.818999.xyz`。部署文件在服务器 `/opt/kazumiweb/`（`docker-compose.yml` + `.env` + `data/`），不在本仓库。
