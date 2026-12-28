@@ -84,10 +84,12 @@ Future<void> main() async {
     expect(res.statusCode, HttpStatus.ok);
     expect(res.headers.contentType?.mimeType, 'application/vnd.apple.mpegurl');
     expect(body, startsWith('#EXTM3U'));
-    expect(body, contains('#EXT-X-TARGETDURATION:4'));
+    // 两个 4s 的 TS 分片会被合并成一个 8s 虚拟分片（减少小响应请求次数）。
+    expect(body, contains('#EXT-X-TARGETDURATION:8'));
+    expect(body, contains('#EXTINF:8.000000,'));
     expect(body, contains('#EXT-X-ENDLIST'));
     // 重写后的分片应指向代理子路径，且没有 UTF-8 替换字符。
-    expect(body, contains('/proxy/$token/'));
+    expect(body, contains('/proxy/$token/~v0'));
     expect(body.contains('\uFFFD'), isFalse);
     // 代理应显式要求上游不压缩（避免 Range/分片被压缩字节破坏）。
     expect(sawAcceptEncoding, 'identity');

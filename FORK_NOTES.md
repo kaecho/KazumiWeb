@@ -95,6 +95,16 @@
 - **DM84 时长变短修复**：DM84 的 m3u8 每 ~20s 就插一个 `#EXT-X-DISCONTINUITY`，整集被切成 68 个小组，没有占主导的“正片组”。`M3u8AdFilter` 原先把最长组当正片、其余当广告，删掉 263/442 个分片，29:28 的剧集在播放器里只剩 11:53。现在过滤器要求最长组至少占总时长 50% 才启用去广告，并限制单次最多删 35% 时长；经典“长正片组 + 短广告组”仍会过滤。新增 `test/m3u8_ad_filter_test.dart`（4 个用例）。
 - **版本**：`pubspec.yaml` 与 `/api/about` 升到 `0.3.3`。
 
+### 9. 播放卡顿治理：HLS 分片预取/缓存、TS 合并与代理健壮性（2026-12-28）
+
+- **现象**：DM84《灵笼 第二季》播放持续卡顿。服务器 CPU/内存/上游代理均正常；HLS.js 默认逐片顺序请求，每片约 0.7~2MB。
+- **定位**：客户端到 Cloudflare 的短响应存在明显固定开销。本机直连 Cloudflare 测速：0.5MB 3.37s、1MB 3.74s、2MB 4.08s、5MB 5.83s、10MB 6.22s；即 1MB 和 4MB 耗时接近。HLS.js 逐片顺序请求时，每片都要重新付这笔开销，缓冲被吃空。服务端上游并不慢：服务器 localhost 代理 1.4~1.6MB/s，上游直连 0.5~0.9MB/s；问题主要在客户端↔Cloudflare 路径 + 小响应固定开销，叠加 HLS.js 顺序请求。
+- **0.3.4 服务端预取/缓存**：新增 `lib/proxy/hls_segment_cache.dart`。收到 media playlist 预取前 2 片；请求第 i 片时后台预取 i+1..i+2；命中缓存直接返回并支持 `Range: bytes=0-`；48MB 全局上限、每 session 16 片、TTL 180s、并发 2；环境变量 `KAZUMI_WEB_SEGMENT_PREFETCH_AHEAD` / `CACHE_MB` / `CACHE_PER_SESSION` / `CACHE_TTL_SECONDS` / `PREFETCH_CONCURRENCY` 可调。实测缓存命中 18/20，但客户端仍每片 2~3s，卡顿未根治。
+- **0.3.5 TS 分片合并**：新增 `lib/proxy/hls_segment_coalescer.dart`，把连续 TS 分片合并成约 8s 的虚拟分片（默认最多 3 片/组、不跨 `#EXT-X-DISCONTINUITY`、仅无 KEY/MAP/BYTERANGE 的普通 TS；fMP4/加密/字节范围自动回退逐片）。`/proxy/<token>/~vN` 按序拼接原始分片（优先命中缓存/预取，支持 Range）；`KAZUMI_WEB_SEGMENT_COALESCE_SECONDS` 可调/关闭。DM84 请求数：线路1 442→200，线路2 621→332；每次响应约 2~3MB，固定开销被摊薄。
+- **代理健壮性**：上游 m3u8 返回 403/404 HTML 或非 `#EXTM3U` 内容时，不再把 HTML 当播放列表解析成假 m3u8，改为透传上游状态/返回 502；cloudflared 测试切换为 `--protocol http2`（当前保留）。
+- **验证**：公开播放页 DM84 线路2 第12集（51:01）80s：虚拟分片 7 次，平均 2.0MB / 1.9s（约 1.1MB/s），0 次 waiting/stalled，每 10s 进度稳定推进 10s；线路1 第1集 50s：0 次 waiting，8.1s 起播后稳定。服务端虚拟分片 v1 起命中缓存 0~2ms。`flutter analyze` 通过；`flutter test --exclude-tags network` → 43 passed, 1 skipped（新增 8 个缓存/合并用例）。
+- **版本**：`pubspec.yaml` 与 `/api/about` 升到 `0.3.5`。
+
 ## 部署
 
 目标：`huhawei-sg` 的 `/opt/kazumiweb`，通过 Cloudflare Tunnel 暴露为 `https://kazumi.818999.xyz`。部署文件在服务器 `/opt/kazumiweb/`（`docker-compose.yml` + `.env` + `data/`），不在本仓库。
