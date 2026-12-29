@@ -40,7 +40,7 @@ import 'package:kazumi_web/utils/http_headers.dart';
 /// 视频源解析、弹幕聚合全部在本进程完成；观看历史与收藏自持。
 /// 对浏览器暴露的 /api/* 契约与旧实现完全一致，Web UI 零改动。
 /// 应用版本（与 pubspec.yaml 保持一致，web 端"关于"页展示用）。
-const String appVersion = '0.3.7';
+const String appVersion = '0.3.8';
 
 class KazumiWebServer {
   KazumiWebServer({
@@ -362,6 +362,8 @@ class KazumiWebServer {
         pluginName: plugin.name,
         createdAt: DateTime.now(),
         localPlaylist: localPlaylist,
+        adBlocker: GStorage.getSetting(SettingsKeys.forceAdBlocker) ||
+            plugin.adBlocker,
       );
       final token = _sessionStore.register(session);
       return _json({
@@ -749,6 +751,7 @@ class KazumiWebServer {
     // 挂、同域 .NET 客户端正常），经本机代理即可绕过。代理地址跟随
     // 桌面版设置（proxyUrl）。
     'proxyEnable': SettingsKeys.proxyEnable,
+    'forceAdBlocker': SettingsKeys.forceAdBlocker,
   };
 
   static const Map<String, SettingKey<String>> _webStringSettings = {

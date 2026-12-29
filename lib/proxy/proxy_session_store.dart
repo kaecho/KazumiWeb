@@ -11,11 +11,15 @@ class ProxySession {
     required this.pluginName,
     required this.createdAt,
     this.localPlaylist,
+    this.adBlocker = false,
   });
 
   /// 解析得到的主资源 URL（通常是一个 m3u8 或 mp4 的直链）。
   /// 当 [localPlaylist] 非空时，这里保存生成它的临时文件路径，仅用于日志。
   final String originalUrl;
+
+  /// 是否启用 m3u8 广告过滤（对齐上游 `plugin.adBlocker || forceAdBlocker`）。
+  final bool adBlocker;
 
   /// POST 嗅探得到的 m3u8 正文。浏览器无法重放原始请求，所以服务端
   /// 直接持有这份已绝对化 URI 的播放列表，并在 `/proxy/<token>` 返回。

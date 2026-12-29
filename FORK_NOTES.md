@@ -131,6 +131,14 @@
 - Web 侧使用 `VideoSourceFormat`：`playlistMessage` 对 `#EXTM3U` / `.m3u8` 标记 `hls`（mp4 保持 `auto`），`/api/resolve` 的 `streamType` 结合 `source.format == hls` 判定，解决无 `.m3u8` 后缀嗅探地址被标为 `unknown` 的边界情况。
 - 新增 `test/video_source_format_test.dart`；`pubspec.yaml` 与 `appVersion` 升至 `0.3.7`。`flutter analyze` 无问题，`flutter test --exclude-tags network` 52 passed / 1 skipped。
 
+
+### 13. 去广告开关对齐上游（0.3.8，2026-12-30）
+
+- 上游播放去广告条件为 `forceAdBlocker || plugin.adBlocker`（mpv 侧传 `demuxer-lavf-o=hls_ad_filter`），Dart 版 `M3u8AdFilter` 用于非 mpv 场景。Web 无 libmpv，沿用代理层 `M3u8AdFilter`。
+- `ProxySession` 增加 `adBlocker`（默认 `false`），代理仅在 `session.adBlocker` 为真时运行 `filterAds`；`server.dart` 会话注册改为 `GStorage.getSetting(SettingsKeys.forceAdBlocker) || plugin.adBlocker`。
+- 新增 `SettingsKeys.forceAdBlocker`（默认 `false`）并加入 `/api/settings` 读写白名单（`PUT /api/settings` 热生效）。保留 0.3.3 防误删护栏。
+- 新增 `test/proxy_adblocker_switch_test.dart`；`pubspec.yaml` 与 `appVersion` 升至 `0.3.8`。`flutter analyze` 无问题，`flutter test --exclude-tags network` 54 passed / 1 skipped。
+
 ## 部署
 
 目标：`huhawei-sg` 的 `/opt/kazumiweb`，通过 Cloudflare Tunnel 暴露为 `https://kazumi.818999.xyz`。部署文件在服务器 `/opt/kazumiweb/`（`docker-compose.yml` + `.env` + `data/`），不在本仓库。

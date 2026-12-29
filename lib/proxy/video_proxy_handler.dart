@@ -120,6 +120,7 @@ class VideoProxyHandler {
         session.localPlaylist!,
         Uri.parse('https://local.invalid/'),
         token,
+        adBlocker: session.adBlocker,
       );
     }
 
@@ -194,6 +195,7 @@ class VideoProxyHandler {
         upstreamResponse: upstreamResponse,
         targetUri: targetUri,
         token: token,
+        adBlocker: session.adBlocker,
       );
     }
 
@@ -428,6 +430,7 @@ class VideoProxyHandler {
     required HttpClientResponse upstreamResponse,
     required Uri targetUri,
     required String token,
+    bool adBlocker = false,
   }) async {
     final bodyBytes = await _readAll(upstreamResponse);
     final decodedBytes = _decodeContentEncoding(
@@ -458,7 +461,8 @@ class VideoProxyHandler {
         headers: {'content-type': 'text/plain; charset=utf-8'},
       );
     }
-    return _rewritePlaylistText(bodyText, targetUri, token);
+    return _rewritePlaylistText(bodyText, targetUri, token,
+        adBlocker: adBlocker);
   }
 
   /// 上游 m3u8 可能仍返回 gzip/deflate（即使请求了 identity）。不解压会把
@@ -492,14 +496,16 @@ class VideoProxyHandler {
   Response _rewritePlaylistText(
     String bodyText,
     Uri baseUri,
-    String token,
-  ) {
+    String token, {
+    bool adBlocker = false,
+  }) {
     final String rewritten;
     if (M3u8Parser.detectType(bodyText) == M3u8Type.media) {
       rewritten = _buildFilteredMediaPlaylist(
         bodyText: bodyText,
         baseUri: baseUri,
         token: token,
+        adBlocker: adBlocker,
       );
     } else {
       final rewriter = M3u8Rewriter(
@@ -518,8 +524,8 @@ class VideoProxyHandler {
     );
   }
 
-  /// 用 [M3u8AdFilter] 去广告，再把每条 segment / EXT-X-KEY 的 URI 改写成
-  /// 通过本服务代理的 `/proxy/<token>/<base64>` 形式。
+  /// 按需用 [M3u8AdFilter] 去广告（由 [adBlocker] 开关控制，对齐上游），再把每条
+  /// segment / EXT-X-KEY 的 URI 改写成通过本服务代理的 `/proxy/<token>/<base64>` 形式。
   ///
   /// 安全降级：当源 m3u8 不含 #EXT-X-DISCONTINUITY 时 filterAds 直接返回原列表。
   /// 偶发解析异常时降级为旧的逐行 rewrite，至少能播。
@@ -527,12 +533,15 @@ class VideoProxyHandler {
     required String bodyText,
     required Uri baseUri,
     required String token,
+    bool adBlocker = false,
   }) {
     try {
       final playlist =
           M3u8Parser.parseMediaPlaylist(bodyText, baseUri.toString());
       final originalCount = playlist.segments.length;
-      var filtered = M3u8AdFilter.filterAds(playlist.segments);
+      var filtered = adBlocker
+          ? M3u8AdFilter.filterAds(playlist.segments)
+          : playlist.segments;
       if (filtered.isEmpty && originalCount > 0) {
         // 广告过滤不应让整条播放列表消失；极端情况下保留原列表。
         filtered = playlist.segments;

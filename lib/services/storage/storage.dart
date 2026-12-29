@@ -30,6 +30,7 @@ class SettingsKeys {
   static const bangumiAccessToken =
       SettingKey<String>('bangumiAccessToken', '');
   static const danmakuChConvert = SettingKey<int>('danmakuChConvert', 0);
+  static const forceAdBlocker = SettingKey<bool>('forceAdBlocker', false);
 
   // companion 自己的设置
   static const serverPort = SettingKey<int>('serverPort', 8333);
