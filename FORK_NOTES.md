@@ -116,6 +116,13 @@
   - `seeked` 事件仅在时间差超过 `1.0s` 或 `lastTime` 非有限值时调用 `danmaku.clear()`。
 - **验证**：`node --check web/player.js` 通过；同步 `web/` 到 `huhawei-sg`（免重建镜像，`player.js` 为 `no-cache`），本地/服务器/容器 HTTP 三端 SHA-256 一致。真实 Chromium 访问线上验证：DM84 第 11 集（`t=648..686`）、第 12 集（`t=292..326`，跨 `disc=14..15` PTS 不连续点）均走 `hls.js`（`maxAhead` 约 69~70s），0 次跳变、0 次 `waiting`、0 次 `DANMAKU_RESET`、0 丢帧；服务端稳态分片缓存命中 0~2ms。禁用 MSE/MMS 后正确回退原生 HLS 并正常推进播放。
 
+
+### 11. 直接媒体地址跳过 WebView 解析（giriGiriLove 修复，0.3.6，2026-12-29）
+
+- **问题**：官方 `giriGiriLove` 规则（v2.7）API 直接返回 m3u8，但 `episodePage` 包了一层 AtomPlayer `atom.php?url=<m3u8>`。页面在服务器无头 WebKitGTK 中未发起 m3u8 请求也未设置非 blob `<video src>`，导致 20s 嗅探超时（504），而服务器到源站与 CDN 网络正常。
+- **改动**：`lib/core/source_resolver.dart` 增加通用的 `extractDirectMediaUrl`——识别直接的 `.m3u8`/`.mp4` URL，以及包装页 URL 的 `url` 查询参数中的直接 `.m3u8`/`.mp4` URL；命中后直接返回 `VideoSource`，不启动 WebView、不进串行锁。无任何源名/域名硬编码，规则文件无需修改。
+- **测试与版本**：新增 `test/source_resolver_direct_media_test.dart`（5 个用例）；`flutter analyze` 无问题，`flutter test --exclude-tags network` 48 passed / 1 skipped；`pubspec.yaml` 与 `appVersion` 升至 `0.3.6`。已部署到 `huhawei-sg` 并在公网浏览器验证播放正常。
+
 ## 部署
 
 目标：`huhawei-sg` 的 `/opt/kazumiweb`，通过 Cloudflare Tunnel 暴露为 `https://kazumi.818999.xyz`。部署文件在服务器 `/opt/kazumiweb/`（`docker-compose.yml` + `.env` + `data/`），不在本仓库。

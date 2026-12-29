@@ -1,6 +1,6 @@
 name: kazumi_web
 description: Standalone Kazumi web server — browse & watch anime from any LAN browser, powered by the Kazumi rule ecosystem.
-version: 0.3.5
+version: 0.3.6
 publish_to: none
 
 environment:
