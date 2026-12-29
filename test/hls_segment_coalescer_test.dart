@@ -1,6 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:kazumi_web/m3u8_parser.dart';
+import 'package:kazumi_web/utils/m3u8_parser.dart';
 import 'package:kazumi_web/proxy/hls_segment_coalescer.dart';
 
 M3u8Segment _seg(

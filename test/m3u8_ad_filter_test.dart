@@ -3,8 +3,8 @@
 // 29:28 的剧集被删到 11:53。过滤器必须保守：没有占主导的组就不去广告。
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:kazumi_web/m3u8_ad_filter.dart';
-import 'package:kazumi_web/m3u8_parser.dart';
+import 'package:kazumi_web/utils/m3u8_ad_filter.dart';
+import 'package:kazumi_web/utils/m3u8_parser.dart';
 
 M3u8Segment _seg(int group, int index, {double duration = 4.0}) {
   return M3u8Segment(

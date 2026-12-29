@@ -123,6 +123,14 @@
 - **改动**：`lib/core/source_resolver.dart` 增加通用的 `extractDirectMediaUrl`——识别直接的 `.m3u8`/`.mp4` URL，以及包装页 URL 的 `url` 查询参数中的直接 `.m3u8`/`.mp4` URL；命中后直接返回 `VideoSource`，不启动 WebView、不进串行锁。无任何源名/域名硬编码，规则文件无需修改。
 - **测试与版本**：新增 `test/source_resolver_direct_media_test.dart`（5 个用例）；`flutter analyze` 无问题，`flutter test --exclude-tags network` 48 passed / 1 skipped；`pubspec.yaml` 与 `appVersion` 升至 `0.3.6`。已部署到 `huhawei-sg` 并在公网浏览器验证播放正常。
 
+
+### 12. 跟齐上游视频源接口结构（0.3.7，2026-12-30）
+
+- 新增 `lib/services/video_source/video_source_format.dart`（与官方一致）；`VideoSource` 补回 `format` 字段与官方 `toString()`；`VideoParserEvent` 改为官方同款的命名 record typedef（`url`/`offset`/`format`），`video_webview_controller.dart` 改用私有 `_videoParserEventController` 与官方签名一致的 `notifyVideoSourceResolved` / `notifySniffedSource`（本地 m3u8 固定 `VideoSourceFormat.hls`）；`WebViewVideoSourceService` 透传 `format`；`video_webview_windows_impl.dart` 补回 `format: VideoSourceFormat.hls`。保留 Web 自有增量（`processTerminatedEventController`、`notifySniffedSource` 异常回退兜底、回收机制）。
+- `lib/m3u8_parser.dart` 与 `lib/m3u8_ad_filter.dart` 按官方目录结构移至 `lib/utils/`，同步更新全部 import 和测试。
+- Web 侧使用 `VideoSourceFormat`：`playlistMessage` 对 `#EXTM3U` / `.m3u8` 标记 `hls`（mp4 保持 `auto`），`/api/resolve` 的 `streamType` 结合 `source.format == hls` 判定，解决无 `.m3u8` 后缀嗅探地址被标为 `unknown` 的边界情况。
+- 新增 `test/video_source_format_test.dart`；`pubspec.yaml` 与 `appVersion` 升至 `0.3.7`。`flutter analyze` 无问题，`flutter test --exclude-tags network` 52 passed / 1 skipped。
+
 ## 部署
 
 目标：`huhawei-sg` 的 `/opt/kazumiweb`，通过 Cloudflare Tunnel 暴露为 `https://kazumi.818999.xyz`。部署文件在服务器 `/opt/kazumiweb/`（`docker-compose.yml` + `.env` + `data/`），不在本仓库。

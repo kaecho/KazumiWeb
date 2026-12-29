@@ -241,10 +241,10 @@ class WebViewVideoSourceService implements IVideoSourceService {
           throw VideoSourceTimeoutException(timeout);
         },
       );
-      final cancelFuture = request.cancelled.then<(String, int)>((_) {
+      final cancelFuture = request.cancelled.then<VideoParserEvent>((_) {
         throw const VideoSourceCancelledException();
       });
-      final terminateFuture = terminated.future.then<(String, int)>((_) {
+      final terminateFuture = terminated.future.then<VideoParserEvent>((_) {
         throw const VideoSourceNotFoundException('WebView process terminated');
       });
       final event = await Future.any([
@@ -257,9 +257,10 @@ class WebViewVideoSourceService implements IVideoSourceService {
       _throwIfTerminated(terminated);
 
       return VideoSource(
-        url: event.$1,
-        offset: event.$2,
+        url: event.url,
+        offset: event.offset,
         type: VideoSourceType.online,
+        format: event.format,
       );
     } catch (e) {
       if (e is VideoSourceCancelledException) {

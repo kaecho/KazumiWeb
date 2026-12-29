@@ -10,8 +10,8 @@ import 'package:kazumi_web/proxy/hls_segment_coalescer.dart';
 import 'package:kazumi_web/proxy/m3u8_rewriter.dart';
 import 'package:kazumi_web/proxy/proxy_session_store.dart';
 import 'package:kazumi_web/logger.dart';
-import 'package:kazumi_web/m3u8_ad_filter.dart';
-import 'package:kazumi_web/m3u8_parser.dart';
+import 'package:kazumi_web/utils/m3u8_ad_filter.dart';
+import 'package:kazumi_web/utils/m3u8_parser.dart';
 import 'package:kazumi_web/services/network/proxy_utils.dart';
 import 'package:kazumi_web/services/storage/storage.dart';
 

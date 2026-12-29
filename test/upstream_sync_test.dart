@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shelf/shelf.dart' as shelf;
 
-import 'package:kazumi_web/m3u8_parser.dart';
+import 'package:kazumi_web/utils/m3u8_parser.dart';
 import 'package:kazumi_web/plugins/api_rule_config.dart';
 import 'package:kazumi_web/proxy/proxy_session_store.dart';
 import 'package:kazumi_web/proxy/video_proxy_handler.dart';

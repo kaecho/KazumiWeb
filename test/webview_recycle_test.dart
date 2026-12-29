@@ -60,9 +60,9 @@ class FakeVideoWebviewController extends VideoWebviewController<Object> {
       });
       await gate.future;
     }
-    if (autoResolve && !isDisposed && !videoParserEventController.isClosed) {
+    if (autoResolve && !isDisposed) {
       Timer(resolveDelay, () {
-        if (isDisposed || videoParserEventController.isClosed) return;
+        if (isDisposed) return;
         notifyVideoSourceResolved(videoUrl);
       });
     }

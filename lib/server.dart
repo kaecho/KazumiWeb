@@ -31,6 +31,7 @@ import 'package:kazumi_web/services/network/rules_mirror.dart';
 import 'package:kazumi_web/services/plugin/rule_engine_models.dart';
 import 'package:kazumi_web/services/storage/storage.dart';
 import 'package:kazumi_web/services/video_source/video_source_service.dart';
+import 'package:kazumi_web/services/video_source/video_source_format.dart';
 import 'package:kazumi_web/utils/http_headers.dart';
 
 /// LAN Web 服务（独立版）。
@@ -39,7 +40,7 @@ import 'package:kazumi_web/utils/http_headers.dart';
 /// 视频源解析、弹幕聚合全部在本进程完成；观看历史与收藏自持。
 /// 对浏览器暴露的 /api/* 契约与旧实现完全一致，Web UI 零改动。
 /// 应用版本（与 pubspec.yaml 保持一致，web 端"关于"页展示用）。
-const String appVersion = '0.3.6';
+const String appVersion = '0.3.7';
 
 class KazumiWebServer {
   KazumiWebServer({
@@ -369,7 +370,9 @@ class KazumiWebServer {
         'originalUrl': session.originalUrl,
         'pluginName': session.pluginName,
         'streamType':
-            localPlaylist != null ? 'hls' : _detectStreamType(source.url),
+            (localPlaylist != null || source.format == VideoSourceFormat.hls)
+                ? 'hls'
+                : _detectStreamType(source.url),
       });
     } on VideoSourceTimeoutException catch (e) {
       return _jsonError(504, 'resolve_timeout', e.toString());

@@ -6,6 +6,7 @@ import 'package:kazumi_web/services/network/proxy_utils.dart';
 import 'package:kazumi_web/services/logging/logger.dart';
 import 'package:webkit_webview/webkit_webview.dart';
 import 'package:kazumi_web/utils/media.dart';
+import 'package:kazumi_web/services/video_source/video_source_format.dart';
 
 class VideoWebviewLinuxImpl extends VideoWebviewController<WebkitWebview> {
   bool bridgeInited = false;
@@ -108,7 +109,17 @@ class VideoWebviewLinuxImpl extends VideoWebviewController<WebkitWebview> {
           isVideoSourceLoaded = true;
           videoLoadingEventController.add(false);
           unloadPage();
-          notifySniffedSource(url, method: data['method'], body: data['body']);
+          final bodyText = data['body'];
+          final isHls = (bodyText is String &&
+                  bodyText.trimLeft().startsWith('#EXTM3U')) ||
+              (Uri.tryParse(url)?.path.toLowerCase().endsWith('.m3u8') ??
+                  false);
+          notifySniffedSource(
+            url,
+            method: data['method'],
+            body: data['body'],
+            format: isHls ? VideoSourceFormat.hls : VideoSourceFormat.auto,
+          );
         }
         return;
       }

@@ -1,4 +1,4 @@
-import 'package:kazumi_web/m3u8_parser.dart';
+import 'package:kazumi_web/utils/m3u8_parser.dart';
 
 /// 合并后的一个虚拟分片：由若干连续的原始 TS 分片按顺序拼接而成。
 class SegmentGroup {

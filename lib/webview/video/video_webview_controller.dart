@@ -6,11 +6,18 @@ import 'package:flutter/foundation.dart';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as path;
 
-import 'package:kazumi_web/m3u8_parser.dart';
+import 'package:kazumi_web/utils/m3u8_parser.dart';
+import 'package:kazumi_web/services/video_source/video_source_format.dart';
 import 'package:kazumi_web/utils/media.dart';
 import 'package:kazumi_web/webview/video/impl/video_webview_windows_impl.dart';
 import 'package:kazumi_web/webview/video/impl/video_webview_linux_impl.dart';
 import 'package:kazumi_web/webview/video/impl/video_webview_apple_impl.dart';
+
+typedef VideoParserEvent = ({
+  String url,
+  int offset,
+  VideoSourceFormat format,
+});
 
 // 与上游 Kazumi 的差异：只保留桌面平台（Windows/Linux/macOS）的实现
 // 分支，移动端被裁剪。其余内容与上游保持一致，便于跟随上游同步。
@@ -56,17 +63,24 @@ abstract class VideoWebviewController<T> {
   Stream<void> get onProcessTerminated =>
       processTerminatedEventController.stream;
 
-  // Stream to notify video source URL when the video source is loaded
-  // The first parameter is the video source URL and the second parameter is the video offset (start position)
-  final StreamController<(String, int)> videoParserEventController =
-      StreamController<(String, int)>.broadcast();
+  // Stream to notify when a video source URL is resolved, including its
+  // playback offset and any format information confirmed by the parser.
+  final StreamController<VideoParserEvent> _videoParserEventController =
+      StreamController<VideoParserEvent>.broadcast();
 
-  Stream<(String, int)> get onVideoURLParser =>
-      videoParserEventController.stream;
+  Stream<VideoParserEvent> get onVideoURLParser =>
+      _videoParserEventController.stream;
 
   @protected
-  void notifyVideoSourceResolved(String url) {
-    videoParserEventController.add((url, offset));
+  void notifyVideoSourceResolved(
+    String url, {
+    VideoSourceFormat format = VideoSourceFormat.auto,
+  }) {
+    _videoParserEventController.add((
+      url: url,
+      offset: offset,
+      format: format,
+    ));
   }
 
   /// Playlists fetched by non-GET requests cannot be replayed by URL, so they
@@ -77,9 +91,10 @@ abstract class VideoWebviewController<T> {
     String url, {
     String? method,
     String? body,
+    VideoSourceFormat format = VideoSourceFormat.auto,
   }) async {
     if (method == null || body == null || method.toUpperCase() == 'GET') {
-      notifyVideoSourceResolved(url);
+      notifyVideoSourceResolved(url, format: format);
       return;
     }
     try {
@@ -88,11 +103,11 @@ abstract class VideoWebviewController<T> {
       final file = File(path.join(await getPlayerTempPath(), name));
       await file.writeAsString(playlist);
       logEventController.add('Loading $method playlist body from $url');
-      notifyVideoSourceResolved(file.path);
+      notifyVideoSourceResolved(file.path, format: VideoSourceFormat.hls);
     } catch (error) {
       logEventController.add(
           'Failed to materialize $method playlist from $url: $error');
-      notifyVideoSourceResolved(url);
+      notifyVideoSourceResolved(url, format: format);
     }
   }
 
@@ -106,8 +121,8 @@ abstract class VideoWebviewController<T> {
     if (!videoLoadingEventController.isClosed) {
       videoLoadingEventController.close();
     }
-    if (!videoParserEventController.isClosed) {
-      videoParserEventController.close();
+    if (!_videoParserEventController.isClosed) {
+      _videoParserEventController.close();
     }
     if (!processTerminatedEventController.isClosed) {
       processTerminatedEventController.close();

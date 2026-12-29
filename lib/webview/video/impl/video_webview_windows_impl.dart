@@ -4,6 +4,7 @@ import 'package:kazumi_web/webview/video/video_webview_controller.dart';
 import 'package:kazumi_web/services/storage/storage.dart';
 import 'package:kazumi_web/services/network/proxy_utils.dart';
 import 'package:kazumi_web/services/logging/logger.dart';
+import 'package:kazumi_web/services/video_source/video_source_format.dart';
 
 class VideoWebviewWindowsImpl
     extends VideoWebviewController<WebviewController> {
@@ -66,6 +67,7 @@ class VideoWebviewWindowsImpl
         url,
         method: data['method'],
         body: data['responseBody'],
+        format: VideoSourceFormat.hls,
       );
     }));
     subscriptions.add(headlessWebview!.onVideoSourceLoaded.listen((data) {
