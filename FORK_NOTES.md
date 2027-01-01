@@ -201,6 +201,25 @@
 - **已部署生产**（2027-01-02 01:57–02:05）：commit `d736855`、tag `v0.3.9` 已推送 `kaecho/KazumiWeb`；生产 `/api/about` = `0.3.9` + fork，healthcheck healthy；生产 loopback API **9/9**、公网 Playwright 冒烟 **43/43**（`output/playwright/0.3.9/prod-0.3.9/report.json`）；`/assets/{app,player,styles}` sha256 与仓库一致；清理测试容器/临时目录/旧镜像标签 `sync-v0.3.8`（父层保留可回滚），`_userOverrides` 冒烟副作用已还原，`library.json` 未动；备份 `docker-compose.yml.bak-20270102-015727` / `web.bak-20270102-015727` / `settings.json.bak-20270102-0205`。
 - 部署验证详见 `deploy/kazumiweb/README.md` 的「0.3.9 部署验证」与 `deploy/kazumiweb/DEPLOY_0.3.9.md`；脚本在 `deploy/kazumiweb/`（`deploy-0.3.9.sh`、`verify-0.3.9.py`、`smoke-0.3.9.mjs`、`build-bundle.sh`、`run-flutter.sh`）。
 
+
+### 15. 播放页内嵌媒体地址通用解析（0.3.10，2027-01-02）
+
+- **用户反馈**：`plugin=lzizy&episodeUrl=.../VRmlsBZN/index.html`（road 0 `liangzi` 线路）无法播放，`/api/resolve` 20s 超时 504。要求不针对单个源适配，而是参考官方解决这一类播放页无法播放的问题。
+- **问题归类**：这类规则返回的不是直链，而是自托管播放器页（cloudplay/ArtPlayer/hls.js 等）：
+  - 播放器页把真实 m3u8 写在 HTML 属性/内联配置中（如 `<div id="app" data-url="/.../index.m3u8">`），或由页面 JS 动态写入 DOM / 通过 XHR/JSON 获取，再由 hls.js 加载。
+  - 官方 Kazumi 的做法：WebView 注入 `blobScript`（拦截 fetch/XHR 的 `#EXTM3U` 与 JSON 媒体地址）、`iframeScript`、`videoScript`（`<video>/<source>` + MutationObserver，并用 `.src` 解析相对地址，见上游 #2954）。桌面 WebView（WebView2/WKWebView/Android）支持 MSE，hls.js 会真正发起 m3u8 请求，因此官方能嗅探到。
+  - Web 容器是无头 WebKitGTK 且缺 MSE/解码插件，`Hls.isSupported()` 为 false，播放器页直接显示错误、**从不请求 m3u8**；原有嗅探只等网络请求，因此必然 20s 超时。这是“播放器页 + 无头 MSE 缺失”这一类问题，不是单个源故障。
+  - 另：该规则本身有两条线路，`lzm3u8`（road 1）是直接 m3u8，修复前可切线路规避；`liangzi`（road 0）为播放器页。两者在 0.3.10 均可用。
+- **修复（通用，不含源名/域名特判）**：
+  1. **对齐官方 WebView 注入脚本并泛化**（`lib/webview/video/impl/video_webview_linux_impl.dart`、`video_webview_apple_impl.dart`）：
+     - `videoScript`：在官方 `<video>/<source>`（支持相对 `src`，对齐上游 #2954）+ MutationObserver 基础上，通用扫描播放器常见配置属性（`data-url`/`data-src`/`data-video`/`data-file`/`data-m3u8`/`data-hls`/`data-config` 等）、`data-*`/事件属性中的媒体地址，并处理动态插入/属性变化；相对地址按页面 URL 解析，过滤已知广告/验证码域名；`playlistMessage`/`videoMessage` 仍走原有原生桥接与 `#EXTM3U` 格式判定。
+     - `blobScript`：在官方 fetch/XHR `#EXTM3U` 嗅探与既有 JSON 媒体地址嗅探基础上，增加对 `Artplayer` 构造配置与 `Hls.prototype.loadSource` 的通用捕获（支持相对 URL 与延迟挂载 prototype 的写法），这样即使页面把地址只交给 JS 播放器、未写入 DOM、也未在无头 WebKitGTK 中发起请求，也能解析；Linux 与 Apple 实现同步。
+  2. **静态 HTML 预提取 + 校验**（新增 `lib/core/embedded_media_extractor.dart`）：与 WebView 嗅探并发读取播放页 HTML（Dio stream、限制 512KB、按 content-type 过滤媒体响应），提取 `<video>/<source>`、播放器配置属性、`data-config`/内联脚本中的媒体 URL（处理相对路径、`\/`/`\uXXXX` 转义、HTML 实体、广告/验证码过滤、脚本语境过滤避免误取 `adUrl`/`vast`）；用 Range 探测校验（m3u8 必须 `#EXTM3U`，mp4 校验 `video/*`/`ftyp`）。静态命中则取消 WebView 并等其收尾，WebView 先命中则忽略静态结果，WebView 失败时静态结果兜底。
+  3. `lib/core/source_resolver.dart`：并发调度与取消；`lib/services/video_source/webview_video_source_service.dart`：页面加载阶段响应取消，避免静态已命中时被慢页面阻塞。原直链/包装 URL 提取、DM84 JSON 嗅探、giriGiriLove 等逻辑保持。
+- **测试**：新增 `test/embedded_media_extractor_test.dart`（17 用例：data-url/视频标签/相对与转义 URL/广告语境过滤/去重/默认 HTTP fetch+validate 本地服务/SourceResolver 竞态与取消/回退）；用真实 Chromium 对官方风格 `videoScript`/`blobScript` 跑夹具验证（静态 data-url、相对 `<video>`、`<source>`、动态 `data-url`、Artplayer 构造配置、Hls.loadSource、广告过滤、无媒体页，并在真实 cloudplay 页上验证脚本命中）；`flutter analyze` 无问题；`flutter test --exclude-tags network` **104 passed / 1 skipped**。
+- **测试容器验证（0.3.10）**：API **12/12**（lzizy road0 1.47s/190 段、road1 0.00s/190 段、giriGiriLove、DM84、settings/theme/logs/danmaku 回归）；Playwright 冒烟 **46/46**（含用户原 lzizy URL：ready 7.35s、readyState=4、时长 1680.1s、播放推进；road1 直链 200）；另用临时夹具验证“这一类”不依赖静态 HTML 提取：动态 DOM `data-url`（JS 拼接 URL，resolve 0.42s）、Artplayer 配置（0.12s）、Hls 延迟挂载 `loadSource`（0.20s）均由 WebView 注入脚本命中（容器日志出现 `WebView Callback received: [playlist]`，无 `EmbeddedMediaExtractor` 静态命中）。部署验证详见 `deploy/kazumiweb/README.md` 的 0.3.10 验证。
+- **版本**：`pubspec.yaml` 与 `appVersion` 升至 `0.3.10`；`web/` 无改动（沿用 0.3.9 前端）。
+
 ## 部署
 
 目标：`huhawei-sg` 的 `/opt/kazumiweb`，通过 Cloudflare Tunnel 暴露为 `https://kazumi.818999.xyz`。部署文件在服务器 `/opt/kazumiweb/`（`docker-compose.yml` + `.env` + `data/`），不在本仓库。

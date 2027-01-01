@@ -177,47 +177,194 @@ class VideoWebviewLinuxImpl extends VideoWebviewController<WebkitWebview> {
     }
   """;
 
-  static const String videoScript = """
-    function processVideoElement(video) {
-      let src = video.getAttribute('src');
-      if (src && src.includes('http') && !src.startsWith('blob:') && !src.includes('googleads')) {
-        src = video.src;
-        window.webkit.messageHandlers.msgToNative.postMessage('videoMessage:' + src);
-        return;
+  // 对齐官方 videoScript（<video>/<source> + MutationObserver）并泛化：
+  // 额外扫描播放器常见配置属性（data-url/data-src/...，含 data-config JSON）
+  // 与相对 URL；用于 cloudplay/ArtPlayer 等把 m3u8 写在页面属性里的播放器页，
+  // 不依赖页面自身 hls.js 发起请求（无头 WebKitGTK 无 MSE 时不会请求）。
+  static const String videoScript = r"""
+    (function () {
+      var nativePost = function (message) {
+        try {
+          window.webkit.messageHandlers.msgToNative.postMessage(message);
+        } catch (e) {}
+      };
+
+      var posted = false;
+      var BLOCKED = ['googleads', 'googlesyndication.com', 'doubleclick.net', 'adtrafficquality', 'prestrain'];
+      var MEDIA_ATTRS = [
+        'data-url', 'data-src', 'data-video', 'data-video-url', 'data-play', 'data-play-url',
+        'data-player', 'data-file', 'data-m3u8', 'data-m3u8-url', 'data-hls', 'data-stream',
+        'data-stream-url', 'data-source', 'data-src-url', 'data-config', 'data-options',
+        'data-setup', 'data-settings', 'data-init'
+      ];
+      var MEDIA_RE = /(?:https?:)?\/\/[^\s"'<>\\]+?\.(?:m3u8|mp4)(?![A-Za-z0-9_.])(?:\?[^\s"'<>\\]*)?|\/[^\s"'<>\\]+?\.(?:m3u8|mp4)(?![A-Za-z0-9_.])(?:\?[^\s"'<>\\]*)?|[A-Za-z0-9_][A-Za-z0-9_.\/-]*\.(?:m3u8|mp4)(?![A-Za-z0-9_.])(?:\?[^\s"'<>\\]*)?/gi;
+
+      function isBlocked(url) {
+        var lower = String(url || '').toLowerCase();
+        for (var i = 0; i < BLOCKED.length; i++) {
+          if (lower.indexOf(BLOCKED[i]) >= 0) return true;
+        }
+        return false;
       }
-      const sources = video.getElementsByTagName('source');
-      for (let source of sources) {
-        src = source.getAttribute('src');
-        if (src && src.includes('http') && !src.startsWith('blob:') && !src.includes('googleads')) {
-          src = source.src;
-          window.webkit.messageHandlers.msgToNative.postMessage('videoMessage:' + src);
+
+      function normalizeText(raw) {
+        var s = String(raw || '');
+        s = s.split('\\/').join('/');
+        s = s.split('\\u002F').join('/').split('\\u002f').join('/');
+        s = s.split('\\u003A').join(':').split('\\u003a').join(':');
+        s = s.split('\\u0026').join('&').split('\\u003D').join('=').split('\\u003d').join('=');
+        s = s.split('\\u003F').join('?').split('\\u003f').join('?');
+        s = s.split('\\u0023').join('#').split('\\u0025').join('%');
+        s = s.split('&amp;').join('&').split('&quot;').join('"').split('&#39;').join("'");
+        return s;
+      }
+
+      function resolveMediaUrl(raw) {
+        var s = normalizeText(raw).trim();
+        if (!s) return '';
+        s = s.replace(/^[\s"'`(\[{]+|[\s"'`)\]}]+$/g, '');
+        if (!s) return '';
+        if (/^(blob:|data:|javascript:|mailto:)/i.test(s)) return '';
+        var u = '';
+        try {
+          u = new URL(s, location.href).href;
+        } catch (e) {
+          return '';
+        }
+        if (!/^https?:/i.test(u)) return '';
+        if (!/\.(?:m3u8|mp4)(?:[?#]|$)/i.test(u)) return '';
+        if (isBlocked(u)) return '';
+        return u;
+      }
+
+      function extractMediaUrls(text) {
+        var out = [];
+        if (!text) return out;
+        var s = normalizeText(text);
+        var m;
+        MEDIA_RE.lastIndex = 0;
+        while ((m = MEDIA_RE.exec(s)) !== null) {
+          var u = resolveMediaUrl(m[0]);
+          if (u && out.indexOf(u) < 0) out.push(u);
+          if (out.length >= 4) break;
+        }
+        return out;
+      }
+
+      function postPlaylist(url) {
+        if (posted || !url) return;
+        posted = true;
+        window.__kazumiPostedPlaylist = true;
+        nativePost('playlistMessage:' + JSON.stringify({ url: String(url), method: 'GET', body: null }));
+      }
+
+      function postVideo(url) {
+        if (posted || !url || url.indexOf('http') < 0) return;
+        posted = true;
+        window.__kazumiVideoPosted = true;
+        nativePost('videoMessage:' + url);
+      }
+
+      function postFromMediaValue(raw) {
+        if (posted || !raw) return;
+        var direct = resolveMediaUrl(raw);
+        if (direct) {
+          postPlaylist(direct);
           return;
         }
+        var urls = extractMediaUrls(raw);
+        if (urls.length) postPlaylist(urls[0]);
       }
-    }
 
-    document.querySelectorAll('video').forEach(processVideoElement);
-
-    const _observer = new MutationObserver((mutations) => {
-      mutations.forEach(mutation => {
-        if (mutation.type === 'attributes' && mutation.target.nodeName === 'VIDEO') {
-          processVideoElement(mutation.target);
-        }
-        mutation.addedNodes.forEach(node => {
-          if (node.nodeName === 'VIDEO') processVideoElement(node);
-          if (node.querySelectorAll) {
-            node.querySelectorAll('video').forEach(processVideoElement);
+      function processVideoElement(video) {
+        if (posted || !video) return;
+        var raw = video.getAttribute('src');
+        if (raw && raw.indexOf('blob:') !== 0 && !isBlocked(raw)) {
+          var resolved = '';
+          try {
+            resolved = video.src || new URL(normalizeText(raw), location.href).href;
+          } catch (e) {}
+          if (resolved && /^https?:/i.test(resolved)) {
+            postVideo(resolved);
+            return;
           }
-        });
-      });  
-    });
+        }
+        var sources = video.getElementsByTagName('source');
+        for (var i = 0; i < sources.length; i++) {
+          var sraw = sources[i].getAttribute('src');
+          if (sraw && sraw.indexOf('blob:') !== 0 && !isBlocked(sraw)) {
+            var su = '';
+            try {
+              su = sources[i].src || new URL(normalizeText(sraw), location.href).href;
+            } catch (e) {}
+            if (su && /^https?:/i.test(su)) {
+              postVideo(su);
+              return;
+            }
+          }
+        }
+      }
 
-    _observer.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['src']
-    });
+      function scanElementStrong(el) {
+        if (posted || !el || el.nodeType !== 1) return;
+        var attrs = el.attributes || [];
+        for (var i = 0; i < attrs.length && !posted; i++) {
+          var name = String(attrs[i].name || '').toLowerCase();
+          var value = attrs[i].value || '';
+          if (!value) continue;
+          if (MEDIA_ATTRS.indexOf(name) >= 0) {
+            postFromMediaValue(value);
+          } else if ((name.indexOf('data-') === 0 || name.indexOf('on') === 0) && /\.(?:m3u8|mp4)(?:[?#]|$)/i.test(value)) {
+            postFromMediaValue(value);
+          }
+        }
+      }
+
+      function scanNode(node) {
+        if (posted || !node) return;
+        if (node.nodeType === 1) {
+          var tag = (node.tagName || '').toLowerCase();
+          if (tag === 'video' || tag === 'source' || tag === 'audio') processVideoElement(node);
+          if (!posted) scanElementStrong(node);
+        }
+        if (node.querySelectorAll && !posted) {
+          var nodes = node.querySelectorAll('*');
+          for (var i = 0; i < nodes.length && !posted; i++) {
+            var el = nodes[i];
+            var t = (el.tagName || '').toLowerCase();
+            if (t === 'video' || t === 'source' || t === 'audio') processVideoElement(el);
+            if (!posted) scanElementStrong(el);
+          }
+        }
+      }
+
+      scanNode(document);
+
+      var observer = new MutationObserver(function (mutations) {
+        if (posted) return;
+        for (var i = 0; i < mutations.length && !posted; i++) {
+          var m = mutations[i];
+          if (m.type === 'attributes' && m.target) {
+            var tag = (m.target.tagName || '').toLowerCase();
+            if (tag === 'video' || tag === 'source' || tag === 'audio') processVideoElement(m.target);
+            if (!posted) scanElementStrong(m.target);
+          } else if (m.addedNodes) {
+            for (var j = 0; j < m.addedNodes.length && !posted; j++) {
+              scanNode(m.addedNodes[j]);
+            }
+          }
+        }
+      });
+
+      try {
+        observer.observe(document.documentElement || document.body, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['src'].concat(MEDIA_ATTRS)
+        });
+      } catch (e) {}
+    })();
   """;
 
   // Runs at documentStart in every frame. Besides the original fetch/XHR
@@ -251,9 +398,28 @@ class VideoWebviewLinuxImpl extends VideoWebviewController<WebkitWebview> {
         }));
       }
 
+      function resolveMediaUrl(raw) {
+        if (typeof raw !== 'string') return '';
+        var s = raw.trim().replace(/^[\s"'`]+|[\s"'`]+$/g, '');
+        if (!s) return '';
+        if (/^(blob:|data:|javascript:|mailto:)/i.test(s)) return '';
+        var u = '';
+        try {
+          u = new URL(s, location.href).href;
+        } catch (e) {
+          return '';
+        }
+        if (!/^https?:/i.test(u)) return '';
+        if (!/\.(?:m3u8|mp4)(?:[?#]|$)/i.test(u)) return '';
+        if (/googleads|googlesyndication|doubleclick|adtrafficquality|prestrain/i.test(u)) return '';
+        return u;
+      }
+
       function extractMediaUrls(value, depth) {
         if (depth > 5 || value === null || value === undefined) return [];
         if (typeof value === 'string') {
+          var direct = resolveMediaUrl(value);
+          if (direct) return [direct];
           return /https?:\/\/[^\s"'<>]+?\.(?:m3u8|mp4)(?:[?#]|$)/i.test(value) ? [value] : [];
         }
         if (Array.isArray(value)) {
@@ -429,6 +595,102 @@ class VideoWebviewLinuxImpl extends VideoWebviewController<WebkitWebview> {
         if (resolved) return;
         return nativeSend.apply(this, arguments);
       };
+
+      // 泛化：部分播放器页把媒体地址只交给 JS 播放器（Artplayer/Hls），既不写进
+      // DOM 属性也不一定在无头 WebKitGTK 中发起网络请求。这里在 documentStart
+      // 包装全局播放器构造器/loadSource，捕获其配置中的媒体地址（支持相对 URL），
+      // 与官方 WebView 嗅探互补，不依赖具体源或页面结构。
+      function captureFromValue(value) {
+        if (resolved || value === null || value === undefined) return false;
+        try {
+          var urls = extractMediaUrls(value, 0);
+          if (urls.length) {
+            postPlaylist(urls[0], 'GET', null);
+            return true;
+          }
+        } catch (e) {}
+        return false;
+      }
+
+      function wrapArtplayer(Orig) {
+        if (typeof Orig !== 'function' || Orig.__kazumiWrapped) return Orig;
+        function Wrapped(option) {
+          try {
+            captureFromValue(option);
+          } catch (e) {}
+          return new Orig(option);
+        }
+        try {
+          Wrapped.prototype = Orig.prototype;
+        } catch (e) {}
+        try {
+          Object.setPrototypeOf(Wrapped, Orig);
+        } catch (e) {}
+        try {
+          var own = Object.getOwnPropertyNames ? Object.getOwnPropertyNames(Orig) : Object.keys(Orig);
+          for (var i = 0; i < own.length; i++) {
+            var k = own[i];
+            if (k === 'prototype' || k === 'length' || k === 'name' || k === 'arguments' || k === 'caller') continue;
+            try { Wrapped[k] = Orig[k]; } catch (e) {}
+          }
+        } catch (e) {}
+        try {
+          Object.defineProperty(Wrapped, '__kazumiWrapped', { value: true });
+        } catch (e) {}
+        return Wrapped;
+      }
+
+      function wrapHls(Orig) {
+        if (typeof Orig !== 'function' || !Orig.prototype || Orig.prototype.__kazumiHlsHooked) return Orig;
+        function wrapLoad(fn) {
+          return function (src) {
+            try {
+              if (!resolved) {
+                var u = resolveMediaUrl(src);
+                if (u) postPlaylist(u, 'GET', null);
+              }
+            } catch (e) {}
+            return fn.apply(this, arguments);
+          };
+        }
+        try {
+          var existing = Orig.prototype.loadSource;
+          if (typeof existing === 'function') {
+            Orig.prototype.loadSource = wrapLoad(existing);
+          } else {
+            // 有的页面先定义构造函数、随后才挂 prototype.loadSource，用访问器拦截后续赋值。
+            var backing = null;
+            Object.defineProperty(Orig.prototype, 'loadSource', {
+              configurable: true,
+              enumerable: true,
+              get: function () { return backing; },
+              set: function (fn) { backing = typeof fn === 'function' ? wrapLoad(fn) : fn; }
+            });
+          }
+          Orig.prototype.__kazumiHlsHooked = true;
+        } catch (e) {}
+        return Orig;
+      }
+
+      var _artplayer;
+      try {
+        Object.defineProperty(window, 'Artplayer', {
+          configurable: true,
+          enumerable: true,
+          get: function () { return _artplayer; },
+          set: function (value) { _artplayer = wrapArtplayer(value); }
+        });
+      } catch (e) {}
+
+      var _hls;
+      try {
+        Object.defineProperty(window, 'Hls', {
+          configurable: true,
+          enumerable: true,
+          get: function () { return _hls; },
+          set: function (value) { _hls = wrapHls(value); }
+        });
+      } catch (e) {}
     })();
   """;
 

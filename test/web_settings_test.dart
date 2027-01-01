@@ -509,10 +509,10 @@ void main() {
       } catch (_) {}
     });
 
-    test('about reports fork repository and 0.3.9 version', () async {
+    test('about reports fork repository and 0.3.10 version', () async {
       final (status, body) = await _httpJson(base, 'GET', '/api/about');
       expect(status, 200);
-      expect(body['version'], '0.3.9');
+      expect(body['version'], '0.3.10');
       expect(body['repository'], 'https://github.com/kaecho/KazumiWeb');
     });
 

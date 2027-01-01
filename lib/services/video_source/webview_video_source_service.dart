@@ -229,7 +229,16 @@ class WebViewVideoSourceService implements IVideoSourceService {
       final loadTerminatedFuture = terminated.future.then<void>((_) {
         throw const VideoSourceNotFoundException('WebView process terminated');
       });
-      await Future.any([loadFuture, loadTerminatedFuture]);
+      // 页面加载期间被取消（例如静态 HTML 已先提取到媒体地址）时立即失败，
+      // 避免等页面 load 完成而阻塞调用方与后续解析。
+      final loadCancelledFuture = request.cancelled.then<void>((_) {
+        throw const VideoSourceCancelledException();
+      });
+      await Future.any([
+        loadFuture,
+        loadTerminatedFuture,
+        loadCancelledFuture,
+      ]);
 
       request.throwIfNotCurrent(_activeRequest);
       _throwIfTerminated(terminated);
