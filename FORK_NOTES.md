@@ -197,8 +197,9 @@
 
 - `lib/core/web_settings.dart` + `test/web_settings_test.dart`（33 用例：归一化/非法值/主题 payload/存储 override/真实 HTTP API GET/PUT/400/原子性/token 不泄露）；`flutter analyze` 无问题；`flutter test --exclude-tags network` **87 passed / 1 skipped**。
 - 前端：`node --check` 通过；app 侧 Playwright + mock **577** 条断言、player 侧 Node 套件 **290 + 163** 条断言全过；player 真实 Chromium 前后对比：1x→2x 同步比 0.495→1.000、冻结 1.5s 位移 282.9→0、500ms 卡顿位移 3.2→97.91（应 97.91）、followSpeed=false 冻结 0.123→0、固定弹幕 2x 时长 1.98s→3.98s；deploy 在测试容器上 API **11/11**、Playwright 冒烟 **43/43**（含 about/nav/settings/sync/wheel/danmaku 六段；sync 段 10/10）。
-- `pubspec.yaml` 与 `appVersion` 升至 **0.3.9**；镜像 `kazumiweb:sync-v0.3.9`；`web/` 仍走 `/opt/kazumiweb/web` 只读 bind mount。
-- 部署验证见 `deploy/kazumiweb/README.md` 的「0.3.9 部署验证」；部署脚本/验证/冒烟脚本在 `deploy/kazumiweb/`（`deploy-0.3.9.sh`、`verify-0.3.9.py`、`smoke-0.3.9.mjs`）。
+- `pubspec.yaml` 与 `appVersion` 升至 **0.3.9**；镜像 `kazumiweb:sync-v0.3.9`（`195183b3855c`，`libapp.so` sha256 `ccc6015a…`）；`web/` 仍走 `/opt/kazumiweb/web` 只读 bind mount。
+- **已部署生产**（2027-01-02 01:57–02:05）：commit `d736855`、tag `v0.3.9` 已推送 `kaecho/KazumiWeb`；生产 `/api/about` = `0.3.9` + fork，healthcheck healthy；生产 loopback API **9/9**、公网 Playwright 冒烟 **43/43**（`output/playwright/0.3.9/prod-0.3.9/report.json`）；`/assets/{app,player,styles}` sha256 与仓库一致；清理测试容器/临时目录/旧镜像标签 `sync-v0.3.8`（父层保留可回滚），`_userOverrides` 冒烟副作用已还原，`library.json` 未动；备份 `docker-compose.yml.bak-20270102-015727` / `web.bak-20270102-015727` / `settings.json.bak-20270102-0205`。
+- 部署验证详见 `deploy/kazumiweb/README.md` 的「0.3.9 部署验证」与 `deploy/kazumiweb/DEPLOY_0.3.9.md`；脚本在 `deploy/kazumiweb/`（`deploy-0.3.9.sh`、`verify-0.3.9.py`、`smoke-0.3.9.mjs`、`build-bundle.sh`、`run-flutter.sh`）。
 
 ## 部署
 
