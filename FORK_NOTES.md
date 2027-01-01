@@ -1,6 +1,6 @@
 # Fork notes
 
-本仓库是 [0Chencc/KazumiWeb](https://github.com/0Chencc/KazumiWeb) 的个人 fork（`kaecho/KazumiWeb`），用于部署到 `https://kazumi.818999.xyz`。
+本仓库项目地址：[kaecho/KazumiWeb](https://github.com/kaecho/KazumiWeb)（fork 自 [0Chencc/KazumiWeb](https://github.com/0Chencc/KazumiWeb)），用于部署到 `https://kazumi.818999.xyz`。
 
 ## 相对上游的改动
 
@@ -138,6 +138,67 @@
 - `ProxySession` 增加 `adBlocker`（默认 `false`），代理仅在 `session.adBlocker` 为真时运行 `filterAds`；`server.dart` 会话注册改为 `GStorage.getSetting(SettingsKeys.forceAdBlocker) || plugin.adBlocker`。
 - 新增 `SettingsKeys.forceAdBlocker`（默认 `false`）并加入 `/api/settings` 读写白名单（`PUT /api/settings` 热生效）。保留 0.3.3 防误删护栏。
 - 新增 `test/proxy_adblocker_switch_test.dart`；`pubspec.yaml` 与 `appVersion` 升至 `0.3.8`。`flutter analyze` 无问题，`flutter test --exclude-tags network` 54 passed / 1 skipped。
+
+### 14. 应用内返回、设置中心、滚轮音量、弹幕源记忆与弹幕同步修复（0.3.9，2027-01-02）
+
+本次按用户反馈完成 6 项 Web 端改动，并对比上游 Kazumi（`Predidit/Kazumi` + `canvas_danmaku 0.3.3`）修正弹幕同步问题。
+
+#### 14.1 应用内返回（不再依赖浏览器 `history.back()`）
+
+- `web/app.js` 新增应用内导航栈 `navStack/navIndex`（`sessionStorage.kzNavStack` 可跨刷新恢复）：`go()` 仍改 hash，`dispatch()` 统一同步栈（同栈顶不动 / 命中前一项视为浏览器后退 / 命中后一项视为前进 / 否则截断压栈）；重定向与非法路由走 `replaceRoute()` 替换栈顶，避免 `[旧路由, 首页]` 返回循环。
+- 暴露 `window.kazumiNavigateBack(fallbackPath)` 与 `window.kazumiSyncRoute()`：栈内有上一项时回上一项；栈底按逻辑父级 fallback（`/bangumi`→`/home`，`/play`、`/episodes`→详情，`/my/*`→`/home?tab=my`，`/settings/*`→`/settings`，`/search`→`/home`）并重置栈；`player.js` 的 `back()` 与 `updateURL()`（`replaceState` 换集）已接入。
+- `appBar` 返回、详情 hero 返回全部改走应用内返回；浏览器自带前进/后退仍正常。
+
+#### 14.2 设置中心（对齐上游可用设置项）
+
+- 新增 `/settings` 设置中心 + 9 个分类页：`player`（播放行为/参数/诊断/恢复默认）、`danmaku`（来源说明、简繁转换、显示、样式、时间校准、屏蔽规则）、`keyboard`（18 个 action 可重绑/多键/增删/冲突提示/恢复默认）、`theme`（深色模式、9 色配色、OLED 优化、系统字体）、`interface`（启动页、追番默认布局、显示评分）、`sync`（Bangumi 账号同步开关 + Access Token）、`network`（Bangumi 镜像、规则仓库镜像/地址、图片镜像、HTTP 代理与地址）、`storage`（清除本地缓存、服务器日志查看/复制/清空）、`about`（版本、项目地址、GPL-3.0、归属）。「我的」页保留观看足迹/历史/规则，新增设置入口（齿轮 + 横幅/tile），原网络/外观/关于区块迁入设置中心。
+- **服务端设置**（`/api/settings`，`lib/server.dart` + `lib/core/web_settings.dart`）：GET 17 键（新增 `proxyUrl`、`danmakuChConvert`、`themeMode`、`themeColor`、`oledEnhance`、`useSystemFont`、`showRating`、`defaultStartupPage`、`defaultCollectLayout`、`bangumiSyncEnable`、`bangumiTokenConfigured`）；PUT 全量校验后原子写入、`putSettingUser` 停止跟随桌面版、`DioFactory.reset()`；`bangumiAccessToken` **只写不读**（GET 永不返回明文）；`proxyUrl` 校验、`themeColor` 归一化为 `default`/8 位小写 ARGB、启动页/追番布局兼容桌面版 `/tab/.../` 与 `cards`。
+- **主题**：`/api/theme` 改为读取 `themeMode/themeColor/oledEnhance/useSystemFont` 并以 `themeColor` 为 seed 生成 light/dark scheme（OLED 生效时 dark 纯黑）；Web `applyTheme` 以服务端为准，新增 9 色 palette（与上游 `colorThemeTypes` 对齐）、`data-font="system"` 系统字体、`data-oled` 兜底；旧 `webThemeMode` 一次性迁移到服务端；`kzSettingsCache`/`kzThemeCache` 离线兜底。
+- **界面**：`showRating=false` 隐藏时间表/搜索/追番/详情评分；`defaultStartupPage` 控制 `/`、`#/home` 无 tab 的默认页；`defaultCollectLayout` 控制追番初始布局（页内切换仅会话生效）。
+- **网络/同步/存储**：代理地址编辑与校验；Bangumi Token 密码框保存/清除（已配置时 placeholder、不回显）；`/api/logs` GET/DELETE 查看/清空服务器日志；清除本地缓存（保留 `deviceId` 与设置缓存）。
+- **桌面设置跟随**：`kazumi_importer.dart` 白名单加入 theme/interface/danmaku 键；用户在 Web 修改后进入 override 不再被覆盖。
+- **未搬运/不适用**：硬件解码/解码器/渲染器/低内存模式/低延迟音频/超分辨率/后台播放/自动画中画、窗口行为/系统标题栏/屏幕帧率/动态配色、下载、WebDAV、一起看、投屏、外部播放、定时关闭、应用内更新（规则在规则管理更新）、BiliBili/Gamer 弹幕源、海量弹幕/去重/来源过滤（Web 仅弹弹play，发送本地回显）。各分类页脚注已说明。
+
+#### 14.3 滚轮调音量重做
+
+- 原实现 `delta = -ev.deltaY * 0.002`：鼠标一格即 20%~24%，难调。改为归一化滚轮 + 累积步进：`deltaMode` 行×33/页×330；100 单位 = 1 步 = 5%（Firefox 3 行×33=99 容差算一格）；`Shift+滚轮` 2% 细调；单次最多 3 步；220ms 无事件归零；到 0/1 清空累积；触控板小 delta 累积后步进；仅变化/边界显示 HUD，副标题「上下滑动 / 滚轮调整（每格 5%）」；Ctrl/顶栏/底栏/面板/弹层忽略。键盘 ↑/↓ 仍为 10%。
+
+#### 14.4 手动弹幕源跨集保持
+
+- 原实现切集后固定回到自动匹配，用户每集都要重新选源。新增 `localStorage.danmakuManualSources`（按 `bid:<bid>` 或 `series:<plugin>:<title>`，最多 20 条）：选源时记录 `{animeId, animeTitle, episodes, baseEpisode, baseIndex, updatedAt}`；切集/切线路/自动下一集/再次进入时按 `target = baseIndex + (episode - baseEpisode)` 映射到弹幕源对应分集并静默加载（label 带「（手动固定）」）；越界回退自动匹配但保留映射；弹幕源 sheet 提供「恢复自动匹配」入口；手动选择立即加载并 toast；独立 `danmakuSeq` 防竞态。
+- 自动匹配算法与上游一致（bgm ID → 弹弹play ID → 集号，标题解析 `第?(\d+)[话集]?`，失败用列表序号）；整集恒定偏移或自动匹配错源时可用时间校准 / 手动弹幕源。
+
+#### 14.5 弹幕与视频同步修复（对比上游 + 根因 + 修复）
+
+**上游实现**（`Kazumi-official` + `canvas_danmaku 0.3.3`）：
+- `canvas_danmaku` 用 Flutter Ticker 真实 elapsed 推进弹幕位置，**不 clamp 帧间隔**；播放/暂停时停/启 Ticker；弹幕由媒体 `positionStream` 的区间 `[previous, position)` 发射，暂停/缓冲/关闭时不发射；`step > 1.5s * playerSpeed` 视为跳转并清空。
+- `updateDanmakuSpeed(playerSpeed)`：`duration = followSpeed ? baseDuration/playerSpeed : baseDuration`，**倍速变化时更新所有在屏弹幕**（`setPlaybackSpeed` 每次调用）。
+- 时间校准：`from - offset`、`to - offset`，**正值 = 延后、负值 = 提前**，范围 **-180..+180 秒**，±1 秒按钮 + 10 秒步进 slider + 「恢复同步」。
+
+**Web 旧实现根因（实测复现）**：
+1. `DanmakuLayer` 用 rAF `dt` 积分推进且 `Math.min(0.1, dt)`：主线程卡顿/掉帧时丢时间 → 弹幕变慢（实测卡顿 500ms：视频走 0.69s，弹幕只走 0.2s）。
+2. HLS 缓冲时 `video.paused` 仍为 false、`currentTime` 停滞，rAF 仍推进 → 弹幕跑到视频前面（实测冻结 `currentTime` 1.5s：弹幕走 290.7px，应 0）。
+3. 倍速只在 emit 时算死 `duration/speed`，已在屏弹幕不随倍速变化 → 中途切 2x/长按快进时弹幕相对变慢（实测 1x→2x：视频走 1.89s，弹幕只走 200.8px，应约 401.6px）。
+4. 时间校准仅 -10..+10 秒且正值为提前，与上游方向相反、范围不足；不同片源剪辑/OP/ED/广告过滤造成的固定偏移常超过 10 秒。
+
+**修复**（`web/player.js` `DanmakuLayer` + `app.js` 校准 UI）：
+- 以**视频时间轴**为基准：`nowTime = currentTime - timeOffset`；滚动弹幕每帧按 `progress` 计算 x（`followSpeed=true` 用视频时间且 `startTime=item.time` 精确对齐；`followSpeed=false` 与固定弹幕用 `playClock`，由 `dtVideo/playbackRate` 累积，暂停/缓冲冻结）；不再 rAF dt 积分。
+- 倍速变化：`followSpeed=true` 已在屏弹幕随视频时间自动加减速（等价上游 `updateDanmakuSpeed`）；`followSpeed=false` 真实时长不变。
+- 缓冲/暂停：`currentTime` 停滞时 `nowTime/playClock` 冻结，弹幕冻结；恢复后连续；跳转（前向 `max(1.5, rate*1.2)`、后向 >0.5s）清屏重同步。
+- 掉帧：位置由时间差计算，不丢时间；发射按视频时间（实测发射延迟平均 18ms、最大 37ms）。
+- 时间校准对齐上游：整数秒 -180..180，**正值=延后、负值=提前**；`timeOffsetVersion=2` 旧数据一次性取反迁移（app/player 两侧一致、幂等）；播放页弹幕设置与设置中心均提供 ±1 秒、±3 分钟快捷、10 秒步进滑杆、恢复同步与说明。
+- 修复后实测（真实 Chromium）：倍速中途 1x→2x 在屏弹幕按视频时间加速（dx 380 vs 预期约 357~400）；缓冲冻结 1.5s 时 dx=0.05px；主线程卡顿 500ms 后 dx 109.6px / dtVideo 0.583s（约 188px/s，与正常速度一致）；真实 HLS 缓冲（currentTime 停滞、readyState=1、paused=false）时弹幕完全冻结；`followSpeed=false` 在 2x 下 dx 183.3 / dtVideo 1.905s（按真实播放秒）；`timeOffset` 正负与 cursor/nowTime 方向正确。
+
+#### 14.6 项目地址
+
+- `/api/about` 的 `repository`、关于页项目地址/问题反馈、`lib/main.dart` 更新检查、README 徽章/Releases/Docker 镜像、`.github/workflows/releases.yml` 镜像地址均改为 fork：`https://github.com/kaecho/KazumiWeb`；保留 Predidit/Kazumi 与 0Chencc/KazumiWeb 的上游归属说明。
+
+#### 14.7 测试与版本
+
+- `lib/core/web_settings.dart` + `test/web_settings_test.dart`（33 用例：归一化/非法值/主题 payload/存储 override/真实 HTTP API GET/PUT/400/原子性/token 不泄露）；`flutter analyze` 无问题；`flutter test --exclude-tags network` **87 passed / 1 skipped**。
+- 前端：`node --check` 通过；app 侧 Playwright + mock **577** 条断言、player 侧 Node 套件 **290 + 163** 条断言全过；player 真实 Chromium 前后对比：1x→2x 同步比 0.495→1.000、冻结 1.5s 位移 282.9→0、500ms 卡顿位移 3.2→97.91（应 97.91）、followSpeed=false 冻结 0.123→0、固定弹幕 2x 时长 1.98s→3.98s；deploy 在测试容器上 API **11/11**、Playwright 冒烟 **43/43**（含 about/nav/settings/sync/wheel/danmaku 六段；sync 段 10/10）。
+- `pubspec.yaml` 与 `appVersion` 升至 **0.3.9**；镜像 `kazumiweb:sync-v0.3.9`；`web/` 仍走 `/opt/kazumiweb/web` 只读 bind mount。
+- 部署验证见 `deploy/kazumiweb/README.md` 的「0.3.9 部署验证」；部署脚本/验证/冒烟脚本在 `deploy/kazumiweb/`（`deploy-0.3.9.sh`、`verify-0.3.9.py`、`smoke-0.3.9.mjs`）。
 
 ## 部署
 

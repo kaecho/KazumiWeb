@@ -3,16 +3,122 @@
 const $app = document.getElementById("app");
 const $navRail = document.getElementById("nav-rail");
 
+// ====== 服务端设置（/api/settings） ======
+// 键与 backend SETTINGS_SPEC 2.1 对齐；GET 缺失的键用默认值补齐，离线时读
+// localStorage.kzSettingsCache 兜底，并同步维护 window.KZ_SETTINGS。
+const KZ_SETTINGS_DEFAULTS = {
+  enableBangumiProxy: false,
+  enableGitProxy: false,
+  proxyEnable: false,
+  forceAdBlocker: false,
+  rulesMirror: "",
+  ruleRepositoryUrl: "",
+  proxyUrl: "",
+  danmakuChConvert: 0,
+  themeMode: "system",
+  themeColor: "default",
+  oledEnhance: false,
+  useSystemFont: false,
+  showRating: true,
+  defaultStartupPage: "popular",
+  defaultCollectLayout: "list",
+  bangumiSyncEnable: false,
+  bangumiTokenConfigured: false,
+};
+const KZ_SETTINGS_CACHE_KEY = "kzSettingsCache";
+const KZ_THEME_CACHE_KEY = "kzThemeCache";
+const KZ_SETTINGS_STATE = { loaded: false, serverOk: false, fromCache: false, error: null };
+const KZ_THEME_STATE = { source: "none" };
+const THEME_MODES = ["system", "light", "dark"];
+const STARTUP_TABS = ["popular", "timeline", "collect", "my"];
+
+function readSettingsCache() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(KZ_SETTINGS_CACHE_KEY) || "null");
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : null;
+  } catch (_) { return null; }
+}
+function persistSettingsCache(data) {
+  try { localStorage.setItem(KZ_SETTINGS_CACHE_KEY, JSON.stringify(data)); } catch (_) {}
+}
+function settingsSnapshot() {
+  return Object.assign({}, KZ_SETTINGS_DEFAULTS, window.KZ_SETTINGS || {});
+}
+function settingValue(key) {
+  const s = settingsSnapshot();
+  return Object.prototype.hasOwnProperty.call(s, key) ? s[key] : KZ_SETTINGS_DEFAULTS[key];
+}
+// 合并服务端结果/缓存进内存与 localStorage；返回最新快照
+function mergeSettingsCache(data) {
+  const merged = Object.assign({}, settingsSnapshot(), data || {});
+  window.KZ_SETTINGS = merged;
+  persistSettingsCache(merged);
+  return merged;
+}
+async function loadSettings() {
+  try {
+    const fresh = await fetchJson("/api/settings");
+    const merged = mergeSettingsCache(fresh);
+    KZ_SETTINGS_STATE.loaded = true;
+    KZ_SETTINGS_STATE.serverOk = true;
+    KZ_SETTINGS_STATE.fromCache = false;
+    KZ_SETTINGS_STATE.error = null;
+    applySettings();
+    return merged;
+  } catch (e) {
+    const cached = readSettingsCache();
+    const merged = mergeSettingsCache(cached || {});
+    KZ_SETTINGS_STATE.loaded = true;
+    KZ_SETTINGS_STATE.serverOk = false;
+    KZ_SETTINGS_STATE.fromCache = !!cached;
+    KZ_SETTINGS_STATE.error = e;
+    applySettings();
+    return merged;
+  }
+}
+async function putServerSettings(patch) {
+  const saved = await fetchJsonPut("/api/settings", patch);
+  const merged = mergeSettingsCache(saved);
+  KZ_SETTINGS_STATE.loaded = true;
+  KZ_SETTINGS_STATE.serverOk = true;
+  KZ_SETTINGS_STATE.fromCache = false;
+  KZ_SETTINGS_STATE.error = null;
+  applySettings();
+  return merged;
+}
+// 展示类设置（showRating / defaultStartupPage / defaultCollectLayout）在渲染处按需读取；
+// 主题属性优先由 applyTheme/loadTheme 应用。若 /api/theme 失败但 /api/settings 成功
+// （或 theme 尚未返回），这里用设置缓存同步深浅/字体/OLED，避免主题不生效。
+function syncThemeAttrsFromSettings() {
+  const root = document.documentElement;
+  const s = settingsSnapshot();
+  const mode = THEME_MODES.includes(s.themeMode) ? s.themeMode : "system";
+  root.dataset.theme = mode === "system" ? "auto" : mode;
+  if (s.useSystemFont) root.dataset.font = "system"; else delete root.dataset.font;
+  if (s.oledEnhance) root.dataset.oled = "true"; else delete root.dataset.oled;
+}
+function applySettings() {
+  if (!window.KZ_SETTINGS) window.KZ_SETTINGS = settingsSnapshot();
+  if (KZ_SETTINGS_STATE.serverOk || KZ_THEME_STATE.source !== "server") syncThemeAttrsFromSettings();
+}
+
 // ====== Theme ======
 // 把 ColorScheme + textTheme 写到一个独立 <style id="theme-tokens">，每次
 // applyTheme 重写整段。这样可以同时为 light/dark/auto 三种 data-theme 状态
 // 都准备好 CSS 变量，切换模式时浏览器无须再发请求。
+// 深色模式 / 系统字体 / OLED 以服务端为准（/api/theme 优先，接口失败时回退设置缓存）。
 function applyTheme(theme) {
+  theme = theme || {};
   const root = document.documentElement;
-  // 外观设置（我的 → 外观设置）优先于服务端下发的 themeMode
-  const localMode = localStorage.getItem("webThemeMode");
-  const mode = localMode || theme.themeMode || "system";
+  const s = settingsSnapshot();
+  const mode = THEME_MODES.includes(theme.themeMode)
+    ? theme.themeMode
+    : (THEME_MODES.includes(s.themeMode) ? s.themeMode : "system");
   root.dataset.theme = mode === "system" ? "auto" : mode;
+  const useSystemFont = typeof theme.useSystemFont === "boolean" ? theme.useSystemFont : !!s.useSystemFont;
+  if (useSystemFont) root.dataset.font = "system"; else delete root.dataset.font;
+  const oled = typeof theme.oledEnhance === "boolean" ? theme.oledEnhance : !!s.oledEnhance;
+  if (oled) root.dataset.oled = "true"; else delete root.dataset.oled;
 
   let style = document.getElementById("theme-tokens");
   if (!style) {
@@ -81,21 +187,43 @@ function hexToRgba(hex, alpha) {
 }
 
 // 主题同步走"惰性刷新"：首次加载 + 页面回到可见时拉一次。
+// 成功时缓存 /api/theme 响应；离线时优先用缓存配色，其次按设置缓存应用深浅/字体/OLED。
 async function loadTheme() {
   try {
-    applyTheme(await fetchJson("/api/theme"));
+    const theme = await fetchJson("/api/theme");
+    try { localStorage.setItem(KZ_THEME_CACHE_KEY, JSON.stringify(theme)); } catch (_) {}
+    applyTheme(theme);
+    KZ_THEME_STATE.source = "server";
   } catch (_) {
-    // 静默：默认 :root 配色仍可用
+    let cached = null;
+    try {
+      const raw = JSON.parse(localStorage.getItem(KZ_THEME_CACHE_KEY) || "null");
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) cached = raw;
+    } catch (_) {}
+    KZ_THEME_STATE.source = cached ? "cache" : "fallback";
+    applyTheme(cached || {});
   }
 }
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") loadTheme();
+  if (document.visibilityState === "visible") {
+    loadTheme();
+    loadSettings();
+  }
 });
 
-// ====== Router ======
-function parseRoute() {
-  const raw = location.hash.slice(1) || "/home";
-  const [path, query] = raw.split("?");
+// ====== Router / 应用内导航栈 ======
+// 应用内维护 navStack/navIndex（sessionStorage 可跨刷新恢复），所有返回按钮走
+// 应用内上一层级，不再依赖浏览器 history.back()；浏览器自带前进/后退仍可用。
+const NAV_SESSION_KEY = "kzNavStack";
+let navStack = [];
+let navIndex = -1;
+
+function parseRouteFromHash(hash) {
+  let raw = String(hash || "").replace(/^#/, "");
+  if (!raw || raw === "/") raw = "/home";
+  let [path, query] = raw.split("?");
+  if (!path) path = "/home";
+  if (path.length > 1) path = path.replace(/\/+$/, "") || "/";
   const params = {};
   if (query) {
     for (const pair of query.split("&")) {
@@ -112,6 +240,162 @@ function go(path, params) {
     : "";
   location.hash = "#" + path + qs;
 }
+// 替换当前栈顶并立即渲染（重定向/非法路由用，避免压栈造成返回循环）
+function replaceRoute(path, params) {
+  const qs = params
+    ? "?" + Object.entries(params).map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v)).join("&")
+    : "";
+  const target = "#" + path + qs;
+  try { history.replaceState(history.state, "", target); } catch (_) { location.hash = target; }
+  if (navIndex >= 0 && navStack.length) {
+    if (navIndex > 0 && navStack[navIndex - 1] === target) {
+      // 重定向回上一项：退栈而不是压入重复项
+      navIndex--;
+      navStack = navStack.slice(0, navIndex + 1);
+    } else {
+      navStack[navIndex] = target;
+      navStack = navStack.slice(0, navIndex + 1);
+    }
+  } else {
+    navStack = [target];
+    navIndex = 0;
+  }
+  saveNavState();
+  return dispatch();
+}
+function toHash(path) {
+  if (!path) return "#/home";
+  if (path.startsWith("#")) return path;
+  return "#" + (path.startsWith("/") ? path : "/" + path);
+}
+function startupTab() {
+  let v = settingValue("defaultStartupPage");
+  if (typeof v === "string") {
+    // 兼容上游路径值（/tab/popular/ 等）；正常已由服务端归一化
+    v = v.trim().replace(/^\/?tab\//, "").replace(/\/+$/, "");
+  }
+  return STARTUP_TABS.includes(v) ? v : "popular";
+}
+function startupHash() {
+  const tab = startupTab();
+  return tab === "popular" ? "#/home" : "#/home?tab=" + tab;
+}
+function resolveHomeTab(params) {
+  const t = params && params.tab;
+  if (STARTUP_TABS.includes(t)) return t;
+  return startupTab();
+}
+
+function saveNavState() {
+  try {
+    sessionStorage.setItem(NAV_SESSION_KEY, JSON.stringify({ stack: navStack, index: navIndex }));
+  } catch (_) {}
+}
+function restoreNavState(hash) {
+  try {
+    const raw = JSON.parse(sessionStorage.getItem(NAV_SESSION_KEY) || "null");
+    if (raw && Array.isArray(raw.stack) && raw.stack.length && Number.isInteger(raw.index)
+        && raw.index >= 0 && raw.index < raw.stack.length && raw.stack[raw.index] === hash) {
+      const stack = raw.stack.filter((x) => typeof x === "string");
+      if (stack.length === raw.stack.length && stack[raw.index] === hash) {
+        navStack = stack;
+        navIndex = raw.index;
+        return true;
+      }
+    }
+  } catch (_) {}
+  return false;
+}
+function initNavStack(hash) {
+  if (!restoreNavState(hash)) {
+    navStack = [hash];
+    navIndex = 0;
+  }
+  saveNavState();
+}
+// dispatch 统一同步栈：
+// 当前 hash 等于栈顶 → 不动；等于前一项 → 浏览器后退；等于后一项 → 浏览器前进；
+// 否则截断当前项之后并压栈。
+function syncNavStack(hash) {
+  if (navIndex < 0 || !navStack.length) {
+    navStack = [hash];
+    navIndex = 0;
+    saveNavState();
+    return;
+  }
+  if (hash === navStack[navIndex]) return;
+  if (navIndex > 0 && hash === navStack[navIndex - 1]) {
+    navIndex--;
+    saveNavState();
+    return;
+  }
+  if (navIndex < navStack.length - 1 && hash === navStack[navIndex + 1]) {
+    navIndex++;
+    saveNavState();
+    return;
+  }
+  navStack = navStack.slice(0, navIndex + 1);
+  navStack.push(hash);
+  navIndex = navStack.length - 1;
+  saveNavState();
+}
+// 逻辑父级 fallback（SETTINGS_SPEC 一）
+function parentHashOf(hash) {
+  const { path, params } = parseRouteFromHash(hash);
+  if (path === "/bangumi") return "#/home";
+  if (path === "/play" || path === "/episodes") {
+    return params.bid ? "#/bangumi?id=" + encodeURIComponent(params.bid) : "#/home";
+  }
+  if (path === "/my/history" || path === "/my/rules") return "#/home?tab=my";
+  if (path === "/settings") return "#/home?tab=my";
+  if (path.startsWith("/settings/")) return "#/settings";
+  if (path === "/search") return "#/home";
+  return "#/home";
+}
+// 应用内返回：优先回导航栈上一项；栈底时回逻辑父级并重置栈，防止循环。
+function kazumiNavigateBack(fallbackPath) {
+  const current = location.hash || "#/home";
+  // 防御：player replaceState 后若未及时 sync，同路径 URL 变化视为替换栈顶
+  if (navIndex >= 0 && navStack[navIndex] !== current) {
+    const curPath = parseRouteFromHash(current).path;
+    const topPath = parseRouteFromHash(navStack[navIndex] || "#/home").path;
+    if (curPath === topPath) {
+      navStack[navIndex] = current;
+      saveNavState();
+    } else {
+      syncNavStack(current);
+    }
+  }
+  if (navIndex > 0) {
+    const target = navStack[navIndex - 1];
+    if (target && target !== current) {
+      location.hash = target; // 让 dispatch 识别为浏览器后退并 navIndex--
+      return;
+    }
+  }
+  const fb = fallbackPath ? toHash(fallbackPath) : parentHashOf(current);
+  navStack = [fb];
+  navIndex = 0;
+  saveNavState();
+  if (location.hash === fb) {
+    // 已在目标页（例如首页 fallback 到自身）：直接重渲染
+    dispatch();
+  } else {
+    location.hash = fb;
+  }
+}
+window.kazumiNavigateBack = kazumiNavigateBack;
+// 供 player.js 在 history.replaceState 改 URL 后同步栈顶
+window.kazumiSyncRoute = function kazumiSyncRoute() {
+  const current = location.hash || "#/home";
+  if (navIndex < 0 || !navStack.length) {
+    navStack = [current];
+    navIndex = 0;
+  } else {
+    navStack[navIndex] = current;
+  }
+  saveNavState();
+};
 
 // ====== DOM helpers ======
 function el(tag, attrs, ...children) {
@@ -241,6 +525,23 @@ const ICONS = {
   cloud_off: '<svg viewBox="0 0 24 24"><path d="M19.35 10.04C18.67 6.59 15.64 4 12 4c-1.48 0-2.85.43-4.01 1.17l1.46 1.46C10.21 6.23 11.08 6 12 6c3.04 0 5.5 2.46 5.5 5.5v.5H19c1.66 0 3 1.34 3 3 0 1.13-.64 2.11-1.56 2.62l1.45 1.45C23.16 18.16 24 16.68 24 15c0-2.64-2.05-4.78-4.65-4.96zM3 5.27l2.75 2.74C2.56 8.15 0 10.77 0 14c0 3.31 2.69 6 6 6h11.73l2 2L21 20.73 4.27 4 3 5.27zM7.73 10l8 8H6c-2.21 0-4-1.79-4-4s1.79-4 4-4h1.73z"/></svg>',
   content_copy: '<svg viewBox="0 0 24 24"><path d="M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z"/></svg>',
   account_tree: '<svg viewBox="0 0 24 24"><path d="M22 11V3h-7v3H9V3H2v8h7V8h2v10h4v3h7v-8h-7v3h-2V8h2v3z"/></svg>',
+  keyboard: '<svg viewBox="0 0 24 24"><path d="M20 5H4c-1.1 0-1.99.9-1.99 2L2 17c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm-9 3h2v2h-2V8zm0 3h2v2h-2v-2zM8 8h2v2H8V8zm0 3h2v2H8v-2zm-1 2H5v-2h2v2zm0-3H5V8h2v2zm9 7H8v-2h8v2zm0-4h-2v-2h2v2zm0-3h-2V8h2v2zm3 3h-2v-2h2v2zm0-3h-2V8h2v2z"/></svg>',
+  cloud: '<svg viewBox="0 0 24 24"><path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96z"/></svg>',
+  storage: '<svg viewBox="0 0 24 24"><path d="M2 20h20v-4H2v4zm2-3h2v2H4v-2zM2 4v4h20V4H2zm4 3H4V5h2v2zm-4 7h20v-4H2v4zm2-3h2v2H4v-2z"/></svg>',
+  shield: '<svg viewBox="0 0 24 24"><path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4z"/></svg>',
+  dark_mode: '<svg viewBox="0 0 24 24"><path d="M12 3c-4.97 0-9 4.03-9 9s4.03 9 9 9 9-4.03 9-9c0-.46-.04-.92-.1-1.36-.98 1.37-2.58 2.26-4.4 2.26-2.98 0-5.4-2.42-5.4-5.4 0-1.81.89-3.42 2.26-4.4-.44-.06-.9-.1-1.36-.1z"/></svg>',
+  light_mode: '<svg viewBox="0 0 24 24"><path d="M12 7c-2.76 0-5 2.24-5 5s2.24 5 5 5 5-2.24 5-5-2.24-5-5-5zM2 13h2c.55 0 1-.45 1-1s-.45-1-1-1H2c-.55 0-1 .45-1 1s.45 1 1 1zm18 0h2c.55 0 1-.45 1-1s-.45-1-1-1h-2c-.55 0-1 .45-1 1s.45 1 1 1zM11 2v2c0 .55.45 1 1 1s1-.45 1-1V2c0-.55-.45-1-1-1s-1 .45-1 1zm0 18v2c0 .55.45 1 1 1s1-.45 1-1v-2c0-.55-.45-1-1-1s-1 .45-1 1zM5.99 4.58c-.39-.39-1.03-.39-1.41 0-.39.39-.39 1.03 0 1.41l1.06 1.06c.39.39 1.03.39 1.41 0s.39-1.03 0-1.41L5.99 4.58zm12.37 12.37c-.39-.39-1.03-.39-1.41 0-.39.39-.39 1.03 0 1.41l1.06 1.06c.39.39 1.03.39 1.41 0 .39-.39.39-1.03 0-1.41l-1.06-1.06zm1.06-10.96c.39-.39.39-1.03 0-1.41-.39-.39-1.03-.39-1.41 0l-1.06 1.06c-.39.39-.39 1.03 0 1.41s1.03.39 1.41 0l1.06-1.06zM7.05 18.36c.39-.39.39-1.03 0-1.41-.39-.39-1.03-.39-1.41 0l-1.06 1.06c-.39.39-.39 1.03 0 1.41s1.03.39 1.41 0l1.06-1.06z"/></svg>',
+  brightness_auto: '<svg viewBox="0 0 24 24"><path d="M10.85 12.65h2.3L12 9l-1.15 3.65zM20 8.69V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12 20 8.69zM14.3 16l-.7-2h-3.2l-.7 2H7.8L11 7h2l3.2 9h-1.9z"/></svg>',
+  bug_report: '<svg viewBox="0 0 24 24"><path d="M20 8h-2.81c-.45-.78-1.07-1.45-1.82-1.96L17 4.41 15.59 3l-2.17 2.17C12.96 5.06 12.49 5 12 5c-.49 0-.96.06-1.41.17L8.41 3 7 4.41l1.62 1.63C7.88 6.55 7.26 7.22 6.81 8H4v2h2.09c-.05.33-.09.66-.09 1v1H4v2h2v1c0 .34.04.67.09 1H4v2h2.81c1.04 1.79 2.97 3 5.19 3s4.15-1.21 5.19-3H20v-2h-2.09c.05-.33.09-.66.09-1v-1h2v-2h-2v-1c0-.34-.04-.67-.09-1H20V8zm-6 8h-4v-2h4v2zm0-4h-4v-2h4v2z"/></svg>',
+  code: '<svg viewBox="0 0 24 24"><path d="M9.4 16.6L4.8 12l4.6-4.6L8 6l-6 6 6 6 1.4-1.4zm5.2 0l4.6-4.6-4.6-4.6L16 6l6 6-6 6-1.4-1.4z"/></svg>',
+  lock: '<svg viewBox="0 0 24 24"><path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/></svg>',
+  font_download: '<svg viewBox="0 0 24 24"><path d="M9.93 13.5h4.14L12 7.98zM20 2H4c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-4.05 16.5l-1.14-3H9.17l-1.12 3H5.96l5.11-13h1.86l5.11 13h-2.09z"/></svg>',
+  web_asset: '<svg viewBox="0 0 24 24"><path d="M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 14H4V8h16v10z"/></svg>',
+  timer: '<svg viewBox="0 0 24 24"><path d="M15 1H9v2h6V1zm-4 13h2V8h-2v6zm8.03-6.61l1.42-1.42c-.43-.51-.9-.99-1.41-1.41l-1.42 1.42A8.962 8.962 0 0 0 12 4c-4.97 0-9 4.03-9 9s4.02 9 9 9a8.994 8.994 0 0 0 7.03-14.61zM12 20c-3.87 0-7-3.13-7-7s3.13-7 7-7 7 3.13 7 7-3.13 7-7 7z"/></svg>',
+  speed: '<svg viewBox="0 0 24 24"><path d="M20.38 8.57l-1.23 1.85a8 8 0 0 1-.22 7.58H5.07A8 8 0 0 1 15.58 6.85l1.85-1.23A10 10 0 0 0 3.35 19a2 2 0 0 0 1.72 1h13.85a2 2 0 0 0 1.74-1 10 10 0 0 0-.27-10.44zm-9.79 6.84a2 2 0 0 0 2.83 0l5.66-8.49-8.49 5.66a2 2 0 0 0 0 2.83z"/></svg>',
+  description: '<svg viewBox="0 0 24 24"><path d="M14 2H6c-1.1 0-1.99.9-1.99 2L4 20c0 1.1.89 2 1.99 2H18c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z"/></svg>',
+  open_in_new: '<svg viewBox="0 0 24 24"><path d="M19 19H5V5h7V3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2v-7h-2v7zM14 3v2h3.59l-9.83 9.83 1.41 1.41L19 6.41V10h2V3h-7z"/></svg>',
+  pause: '<svg viewBox="0 0 24 24"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>',
 };
 // 图标统一包在 span.icon 里，尺寸由 .icon svg 规则控制
 function iconNode(name) {
@@ -272,6 +573,7 @@ function iconBtn(name, opts) {
     type: "button",
     "aria-label": opts.label || "",
     title: opts.label || null,
+    "data-testid": opts.testid || null,
   });
   b.innerHTML = ICONS[name] || "";
   if (opts.dot) b.append(el("span", { class: "dot" }));
@@ -299,7 +601,11 @@ function appBar(opts) {
     class: "app-bar" + (opts.compact ? " is-compact" : "") + (opts.large ? " is-large" : "") + (opts.back ? " has-back" : ""),
   });
   if (opts.back) {
-    bar.append(iconBtn("arrow_back", { label: "返回", onclick: () => history.back() }));
+    bar.append(iconBtn("arrow_back", {
+      label: "返回",
+      testid: "app-back",
+      onclick: () => kazumiNavigateBack(opts.backFallback),
+    }));
   }
   const title = el("div", { class: "app-bar-title" });
   if (opts.titleNode) title.append(opts.titleNode);
@@ -382,7 +688,11 @@ function section(opts) {
 }
 // SettingsTile / SettingsCategoryTile
 function tile(opts) {
-  const node = el(opts.onclick ? "button" : "div", { class: "tile" + (opts.onclick ? " sl" : ""), type: opts.onclick ? "button" : null });
+  const attrs = Object.assign({
+    class: "tile" + (opts.onclick ? " sl" : ""),
+    type: opts.onclick ? "button" : null,
+  }, opts.attrs || {});
+  const node = el(opts.onclick ? "button" : "div", attrs);
   if (opts.badge) node.append(el("span", { class: "tile-badge", html: ICONS[opts.badge] }));
   else if (opts.icon) node.append(el("span", { class: "tile-leading", html: ICONS[opts.icon] }));
   node.append(el("div", { class: "tile-body" },
@@ -405,7 +715,7 @@ function switchNode(checked, onChange) {
 }
 function switchTile(opts) {
   const sw = switchNode(opts.checked, opts.onChange);
-  const t = tile({ icon: opts.icon, title: opts.title, desc: opts.desc, trailing: sw });
+  const t = tile({ icon: opts.icon, title: opts.title, desc: opts.desc, trailing: sw, attrs: opts.attrs });
   t.addEventListener("click", (ev) => { if (ev.target !== sw) sw.click(); });
   t.style.cursor = "pointer";
   return t;
@@ -422,9 +732,60 @@ function sliderTile(opts) {
   };
   sync();
   input.addEventListener("input", () => { sync(); opts.onInput(Number(input.value)); });
-  return el("div", { class: "slider-tile" },
+  const attrs = Object.assign({ class: "slider-tile" }, opts.attrs || {});
+  return el("div", attrs,
     el("div", { class: "slider-head" }, el("span", { class: "slider-label" }, opts.label), value),
     input);
+}
+// 设置页选项 chips：options = [{ value, label, icon? }]
+function choiceChips(options, current, onPick, opts) {
+  opts = opts || {};
+  const wrap = el("div", { class: "chips" + (opts.cls ? " " + opts.cls : "") });
+  for (const opt of options) {
+    const sel = opt.value === current;
+    const b = el("button", {
+      class: "chip sl" + (sel ? " is-selected" : ""),
+      type: "button",
+      "aria-pressed": String(sel),
+      "data-setting": opts.setting || null,
+      "data-value": opts.setting ? String(opt.value) : null,
+    }, sel ? iconSvg("done") : (opt.icon ? iconSvg(opt.icon) : null), opt.label);
+    b.addEventListener("click", () => { if (!sel) onPick(opt.value); });
+    wrap.append(b);
+  }
+  return wrap;
+}
+// 设置页确认弹层：openSheet + 取消/确认
+function confirmSheet(opts) {
+  openSheet({ title: opts.title, desc: opts.desc, compact: true }, (body, close) => {
+    if (opts.body) body.append(opts.body);
+    const confirmBtn = button(opts.confirmLabel || "确定", {
+      variant: "filled",
+      cls: opts.danger ? "btn-danger" : "",
+      icon: opts.icon || null,
+      onclick: async () => {
+        if (confirmBtn.disabled) return;
+        confirmBtn.disabled = true;
+        try { await opts.onConfirm(); } finally { close(); }
+      },
+    });
+    body.append(el("div", { class: "sheet-actions", style: "border:none;padding:16px 0 0" },
+      button(opts.cancelLabel || "取消", { variant: "text", onclick: close }), confirmBtn));
+  });
+}
+// 复制文本（优先 Clipboard API，失败回退 execCommand）
+async function copyTextToClipboard(text) {
+  if (!text) return false;
+  try { await navigator.clipboard.writeText(text); return true; } catch (_) {}
+  try {
+    const ta = el("textarea", { style: "position:fixed;left:-9999px;top:0" });
+    ta.value = text;
+    document.body.append(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch (_) { return false; }
 }
 
 // MaterialBottomSheet：handle + header(title/desc/close) + body
@@ -631,6 +992,7 @@ function bestBangumiImage(images) {
   if (!images) return "";
   return images.large || images.common || images.medium || images.small || images.grid || "";
 }
+function showRatingEnabled() { return settingValue("showRating") !== false; }
 function ratingPill(score) {
   const pill = el("span", { class: "rating-pill" });
   if (score > 0) {
@@ -704,7 +1066,7 @@ renderNavRail("popular");
 
 // ====== Home dispatch ======
 async function renderHome(params) {
-  const tab = (params && params.tab) || "popular";
+  const tab = resolveHomeTab(params);
   $app.innerHTML = "";
   renderNavRail(tab);
   window.scrollTo(0, 0);
@@ -1062,7 +1424,7 @@ function buildTimelineCard(item) {
   let meta = metadata.slice(0, 3).join(" · ");
   if (!meta && item.name && item.name !== title) meta = item.name;
 
-  const foot = el("div", { class: "tl-foot" }, ratingPill(item.ratingScore || 0));
+  const foot = el("div", { class: "tl-foot" }, showRatingEnabled() ? ratingPill(item.ratingScore || 0) : null);
   if (TIMELINE_STATE.collectIds.watching.has(item.id)) {
     const bm = el("span", { class: "bookmark", style: "display:inline-flex" });
     bm.innerHTML = ICONS.bookmark;
@@ -1168,6 +1530,34 @@ const COLLECT_TABS = [
 ];
 function collectLabel(type) { return collectTypeOf(type).label; }
 
+// 追番布局：初始值来自服务端 defaultCollectLayout；页内切换仅保留在本次会话内存中，
+// 不再写 localStorage.collectLayout（旧键由启动迁移处理）。
+const COLLECT_LAYOUT_SESSION = { layout: null, defaultKey: null };
+function defaultCollectLayoutSetting() {
+  let v = settingValue("defaultCollectLayout");
+  if (typeof v === "string") {
+    v = v.trim().toLowerCase();
+    if (v === "cards") v = "grid"; // 兼容上游桌面版取值
+  }
+  if (v === "grid" || v === "list") {
+    // 离线且没有任何服务端数据时，兼容旧 localStorage.collectLayout
+    if (!KZ_SETTINGS_STATE.serverOk && !KZ_SETTINGS_STATE.fromCache) {
+      const legacy = localStorage.getItem("collectLayout");
+      if (legacy === "grid" || legacy === "list") return legacy;
+    }
+    return v;
+  }
+  return "list";
+}
+function initialCollectLayout() {
+  const def = defaultCollectLayoutSetting();
+  if (COLLECT_LAYOUT_SESSION.defaultKey !== def || !COLLECT_LAYOUT_SESSION.layout) {
+    COLLECT_LAYOUT_SESSION.defaultKey = def;
+    COLLECT_LAYOUT_SESSION.layout = def;
+  }
+  return COLLECT_LAYOUT_SESSION.layout;
+}
+
 async function renderTabCollect(container) {
   const bar = appBar({ title: "追番" });
   const page = el("div", { class: "page collect" });
@@ -1175,7 +1565,7 @@ async function renderTabCollect(container) {
 
   let activeType = parseInt(localStorage.getItem("collectActiveType") || "1", 10);
   if (!COLLECT_TABS.some((t) => t.type === activeType)) activeType = 0;
-  let layout = localStorage.getItem("collectLayout") || "list";
+  let layout = initialCollectLayout();
   let keyword = "";
   let items = null;
   let sortKey = "recentlyChanged";
@@ -1199,7 +1589,9 @@ async function renderTabCollect(container) {
   const segGrid = el("button", { class: "seg-btn sl", type: "button", "aria-label": "卡片视图", html: ICONS.grid_view });
   const setLayout = (v) => {
     layout = v;
-    localStorage.setItem("collectLayout", v);
+    // 页内切换只影响本次会话，不覆盖服务端默认布局
+    COLLECT_LAYOUT_SESSION.layout = v;
+    COLLECT_LAYOUT_SESSION.defaultKey = defaultCollectLayoutSetting();
     segGrid.classList.toggle("is-active", v === "grid");
     segList.classList.toggle("is-active", v === "list");
     renderBody();
@@ -1259,9 +1651,6 @@ async function renderTabCollect(container) {
       toast("保存失败：" + e.message);
     }
   }
-  function metaText(c, parts) {
-    return parts.filter(Boolean).join("  ·  ");
-  }
   function buildListRow(c) {
     const b = c.bangumi || {};
     const statusBtn = button(collectLabel(c.type), { small: true, trailingIcon: "expand_more" });
@@ -1270,11 +1659,16 @@ async function renderTabCollect(container) {
       openCollectMenu(statusBtn, c.type, (type) => changeStatus(c, type));
     });
     const year = yearOf(b.airDate);
+    const ratingShown = showRatingEnabled();
+    const metaParts = [];
+    if (year) metaParts.push(year + " 年");
+    if (ratingShown) metaParts.push(b.ratingScore > 0 ? b.ratingScore.toFixed(1) + " 分" : "暂无评分");
+    const metaLine = metaParts.filter(Boolean).join("  ·  ");
     return el("div", { class: "collect-row sl", onclick: () => go("/bangumi", { id: String(c.bangumiId) }) },
       coverImg(bestBangumiImage(b.images), "cover"),
       el("div", { class: "body" },
         el("div", { class: "title" }, b.nameCn || b.name),
-        el("div", { class: "meta" }, metaText(c, [year ? year + " 年" : "", b.ratingScore > 0 ? b.ratingScore.toFixed(1) + " 分" : ""]) || "暂无评分"),
+        metaLine ? el("div", { class: "meta" }, metaLine) : null,
         el("div", { class: "foot" }, statusBtn)));
   }
   function buildPoster(c) {
@@ -1284,14 +1678,15 @@ async function renderTabCollect(container) {
       ev.stopPropagation();
       openCollectMenu(more, c.type, (type) => changeStatus(c, type));
     });
-    const metaParts = [b.ratingScore > 0 ? b.ratingScore.toFixed(1) + " 分" : ""];
+    const metaParts = [];
+    if (showRatingEnabled() && b.ratingScore > 0) metaParts.push(b.ratingScore.toFixed(1) + " 分");
     if (!activeType) metaParts.push(collectLabel(c.type));
     return el("div", { class: "collect-card sl", onclick: () => go("/bangumi", { id: String(c.bangumiId) }) },
       coverImg(bestBangumiImage(b.images)),
       el("div", { class: "foot" },
         el("div", { class: "text" },
           el("div", { class: "title" }, b.nameCn || b.name),
-          el("div", { class: "meta" }, metaParts.filter(Boolean).join(" · "))),
+          metaParts.length ? el("div", { class: "meta" }, metaParts.join(" · ")) : null),
         more));
   }
   function renderBody() {
@@ -1439,7 +1834,7 @@ async function loadCollectIdsForSearch() {
 
 function buildResultCard(item) {
   const meta = el("div", { class: "meta" });
-  if (item.ratingScore > 0) {
+  if (showRatingEnabled() && item.ratingScore > 0) {
     const score = el("span", { class: "score" });
     score.innerHTML = ICONS.star;
     score.append(el("span", {}, item.ratingScore.toFixed(1)));
@@ -1450,7 +1845,7 @@ function buildResultCard(item) {
   return el("div", { class: "result-card sl", onclick: () => go("/bangumi", { id: String(item.id) }) },
     coverImg(bestBangumiImage(item.images)),
     el("div", { class: "title" }, item.nameCn || item.name),
-    meta);
+    meta.childNodes.length ? meta : null);
 }
 
 async function renderSearch(params) {
@@ -1843,7 +2238,7 @@ function starsNode(score) {
 
 async function renderBangumiDetail(params) {
   const id = parseInt(params.id, 10);
-  if (!id) { go("/home"); return; }
+  if (!id) { replaceRoute("/home"); return; }
   $app.innerHTML = "";
   renderNavRail("");
   window.scrollTo(0, 0);
@@ -1867,7 +2262,7 @@ async function renderBangumiDetail(params) {
   const cover = bestBangumiImage(bangumi.images);
   const hero = el("div", { class: "hero" });
   if (cover) hero.append(coverImg(cover, "hero-bg", true, true));
-  hero.append(el("div", { class: "hero-leading" }, iconBtn("arrow_back", { label: "返回", cls: "is-overlay", onclick: () => history.back() })));
+  hero.append(el("div", { class: "hero-leading" }, iconBtn("arrow_back", { label: "返回", cls: "is-overlay", testid: "app-back", onclick: () => kazumiNavigateBack() })));
   const moreBtn = iconBtn("more_horiz", { label: "更多操作", cls: "is-overlay" });
   moreBtn.addEventListener("click", () => openMenu(moreBtn, [
     { label: "保存封面", onclick: () => saveCover(cover, bangumi.nameCn || bangumi.name, id) },
@@ -1885,7 +2280,7 @@ async function renderBangumiDetail(params) {
     heroInfoCol.append(el("div", { class: "hero-info-group" },
       el("div", { class: "hero-info-label" }, "放送开始:"), el("div", { class: "hero-info-value" }, bangumi.airDate)));
   }
-  if (bangumi.ratingScore > 0) {
+  if (showRatingEnabled() && bangumi.ratingScore > 0) {
     const ratingValue = el("div", { class: "hero-info-value hero-info-rating" },
       el("span", { class: "score" }, bangumi.ratingScore.toFixed(1)), starsNode(bangumi.ratingScore));
     heroInfoCol.append(el("div", { class: "hero-info-group" },
@@ -2565,7 +2960,6 @@ function buildEpisodeCommentRow(c) {
 // ============================================================
 // 我的（my_space_view.dart 紧凑布局 × KazumiWeb 能力：历史 / 规则 / 网络 / 外观 / 关于）
 // ============================================================
-const THEME_MODE_LABELS = { system: "跟随系统", light: "浅色", dark: "深色" };
 function localDateKey(d) {
   return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
 }
@@ -2633,7 +3027,7 @@ function openRuleRepositorySheet(current, onSaved) {
     save.addEventListener("click", async () => {
       save.disabled = true;
       try {
-        const saved = await fetchJsonPut("/api/settings", { ruleRepositoryUrl: input.value.trim() });
+        const saved = await putServerSettings({ ruleRepositoryUrl: input.value.trim() });
         close();
         toast(saved.ruleRepositoryUrl ? "已切换规则仓库" : "已恢复官方规则仓库");
         if (onSaved) onSaved(saved.ruleRepositoryUrl || "");
@@ -2649,10 +3043,11 @@ function openRuleRepositorySheet(current, onSaved) {
     setTimeout(() => { try { input.focus(); } catch (_) {} }, 30);
   });
 }
-function currentThemeMode() { return localStorage.getItem("webThemeMode") || "system"; }
-
 async function renderTabMy(container) {
-  const bar = appBar({ title: "我的" });
+  const bar = appBar({
+    title: "我的",
+    actions: [iconBtn("settings", { label: "设置", onclick: () => go("/settings") })],
+  });
   const page = el("div", { class: "page my" });
   container.append(bar, page);
   // 对齐 my_space_view.dart：内容宽 ≥ 840 用宽屏布局，否则紧凑布局
@@ -2679,59 +3074,10 @@ async function renderTabMy(container) {
     el("div", { class: "title" }, title), cap);
   const historyTile = myTile("history", "历史记录", historyCap, "", () => go("/my/history"));
   const rulesTile = myTile("extension", "规则管理", el("div", { class: "cap" }, "管理番剧资源规则"), "is-tertiary", () => go("/my/rules"));
-
-  // ---- 网络：服务端开关（PUT /api/settings，即时生效）+ 规则镜像 + 本地图片镜像 ----
-  let currentMirror = "direct";
-  const mirrorTile = tile({
-    icon: "extension", title: "规则仓库镜像", desc: "当前：" + ruleMirrorLabel(currentMirror), chevron: true,
-    onclick: () => openRuleMirrorPicker(currentMirror, async (key) => {
-      try {
-        const saved = await fetchJsonPut("/api/settings", { rulesMirror: key });
-        currentMirror = saved.rulesMirror || key;
-        const desc = mirrorTile.querySelector(".tile-desc");
-        if (desc) desc.textContent = "当前：" + ruleMirrorLabel(currentMirror);
-        toast("规则仓库镜像已切换为 " + ruleMirrorLabel(currentMirror));
-      } catch (e) { toast("设置失败：" + e.message); }
-    }),
-  });
-  const serverSwitches = {};
-  const netSwitch = (key, icon, title, desc) => {
-    const t = switchTile({
-      icon, title, desc, checked: false,
-      onChange: async (v) => {
-        try {
-          await fetchJsonPut("/api/settings", { [key]: v });
-          toast("已" + (v ? "开启" : "关闭") + "「" + title + "」");
-        } catch (e) {
-          t.querySelector(".m3-switch").setAttribute("aria-checked", String(!v));
-          toast("保存失败：" + e.message);
-        }
-      },
-    });
-    serverSwitches[key] = t;
-    return t;
-  };
-  const network = section({
-    title: "网络",
-    rows: [
-      splitRow(netSwitch("enableBangumiProxy", "open_in_browser", "Bangumi 镜像", "通过镜像服务器获取番剧数据（跟随桌面版，改动后独立生效）")),
-      splitRow(mirrorTile),
-      splitRow(netSwitch("proxyEnable", "tune", "HTTP 代理", "视频源检索经本机代理访问（直连资源站不稳定时开启）")),
-      splitRow(switchTile({
-        icon: "label", title: "图片镜像", desc: "封面与头像经 wsrv.nl 转发，绕过 lain.bgm.tv 的 DNS 污染（仅本浏览器）",
-        checked: APP_SETTINGS.imageMirror,
-        onChange: (v) => { setImageMirror(v); toast(v ? "新加载的图片将走镜像" : "新加载的图片将直连 bgm.tv"); },
-      })),
-    ],
-  });
-
-  // ---- 外观 / 关于 ----
-  const themeTile = tile({ badge: "palette", title: "外观设置", desc: THEME_MODE_LABELS[currentThemeMode()], chevron: true,
-    onclick: () => openThemeModePicker(() => { themeTile.querySelector(".tile-desc").textContent = THEME_MODE_LABELS[currentThemeMode()]; }) });
-  const aboutTile = tile({ badge: "info_outline", title: "关于", desc: "关于本项目", chevron: true, onclick: openAboutSheet });
+  const settingsTile = myTile("settings", "设置", el("div", { class: "cap" }, "播放、弹幕、外观与网络"), "is-settings is-wide", () => go("/settings"));
 
   if (wide) {
-    // 宽屏：个人中心标题 + 统计卡；大规则 tile + 两个小 tile；偏好面板 + 外观/关于
+    // 宽屏：个人中心标题 + 统计卡；大规则 tile + 历史/搜索；底部设置入口横幅
     const heroShape = el("span", { class: "my-hero-shape" });
     const bigTile = el("button", { class: "my-tile-big sl", type: "button", onclick: () => go("/my/rules") },
       el("div", { class: "text" },
@@ -2740,27 +3086,21 @@ async function renderTabMy(container) {
         el("span", { class: "arrow" }, iconSvg("arrow_forward"))),
       el("span", { class: "shape" }, iconSvg("extension")));
     const searchTile = myTile("search", "番剧搜索", el("div", { class: "cap" }, "按名称查找番剧"), "is-tertiary", () => go("/search"));
+    const settingsBanner = el("button", { class: "my-settings-banner sl", type: "button", onclick: () => go("/settings") },
+      el("span", { class: "my-settings-icon", html: ICONS.settings }),
+      el("div", { class: "text" },
+        el("div", { class: "title" }, "设置"),
+        el("div", { class: "cap" }, "播放、弹幕、操作、外观、界面、同步、网络、存储与关于")),
+      el("span", { class: "arrow", html: ICONS.chevron_right }));
     page.append(
       el("div", { class: "my-hero" }, el("div", { class: "my-hero-title" }, heroShape, el("span", {}, "个人中心")), stats),
       el("div", { class: "my-row" }, bigTile, historyTile, searchTile),
-      el("div", { class: "my-row2" },
-        el("div", { class: "my-panel" }, network),
-        el("div", { class: "my-col" }, splitRow(themeTile), splitRow(aboutTile))));
+      settingsBanner);
   } else {
-    page.append(stats, el("div", { class: "my-tiles" }, historyTile, rulesTile), network,
-      section({ title: "应用与外观", rows: [splitRow(themeTile)] }),
-      section({ title: "其他", rows: [splitRow(aboutTile)] }));
+    page.append(stats, el("div", { class: "my-tiles" }, historyTile, rulesTile, settingsTile));
   }
 
-  // 异步：服务端开关当前值 + 观看统计
-  fetchJson("/api/settings").then((s) => {
-    for (const [key, t] of Object.entries(serverSwitches)) {
-      t.querySelector(".m3-switch").setAttribute("aria-checked", String(!!s[key]));
-    }
-    currentMirror = s.rulesMirror || (s.enableGitProxy ? "gitcode" : "direct");
-    const desc = mirrorTile.querySelector(".tile-desc");
-    if (desc) desc.textContent = "当前：" + ruleMirrorLabel(currentMirror);
-  }).catch(() => {});
+  // 异步：观看统计（历史记录仍为服务端数据）
   try {
     const data = await fetchJson("/api/history/list?device=" + encodeURIComponent(getDeviceId()));
     const bangumiIds = new Set();
@@ -2780,39 +3120,6 @@ async function renderTabMy(container) {
     epNum.textContent = "0";
     renderWeeklyActivity(weekChart, []);
   }
-}
-
-// 深色模式三选（localStorage webThemeMode 覆盖服务端 themeMode）
-function openThemeModePicker(onChange) {
-  openSheet({ title: "深色模式", compact: true }, (body, close) => {
-    const current = currentThemeMode();
-    body.append(splitList(["system", "light", "dark"].map((mode) => splitRow(
-      tile({ icon: "palette", title: THEME_MODE_LABELS[mode], trailing: mode === current ? iconSvg("check_circle") : null }),
-      {
-        onclick: () => {
-          localStorage.setItem("webThemeMode", mode);
-          document.documentElement.dataset.theme = mode === "system" ? "auto" : mode;
-          close();
-          onChange && onChange();
-        },
-      }))));
-  });
-}
-
-function openAboutSheet() {
-  openSheet({ title: "关于" }, async (body) => {
-    let version = "";
-    let repo = "https://github.com/0Chencc/KazumiWeb";
-    try {
-      const info = await fetchJson("/api/about");
-      version = info.version || "";
-      if (info.repository) repo = info.repository;
-    } catch (_) {}
-    body.append(el("div", { class: "tonal-card about-card" },
-      el("div", { class: "about-title" }, "KazumiWeb" + (version ? " · v" + version : "")),
-      el("div", { class: "about-sub" }, "Kazumi 的局域网 Web 服务，与桌面版共享规则生态"),
-      el("a", { class: "about-link", href: repo, target: "_blank", rel: "noreferrer" }, repo)));
-  });
 }
 
 // ============================================================
@@ -3399,7 +3706,7 @@ async function renderRuleShop() {
       if (!currentRepo) {
         const mirrorBtn = button("切换规则仓库加速", { icon: "tune", onclick: () => openRuleMirrorPicker(mirror, async (key) => {
           try {
-            const saved = await fetchJsonPut("/api/settings", { rulesMirror: key });
+            const saved = await putServerSettings({ rulesMirror: key });
             mirror = saved.rulesMirror || key;
             updateRepoNote();
             items = null;
@@ -3425,12 +3732,11 @@ async function renderRuleShop() {
     }
     renderFilters(); renderList();
   }
-  try {
-    const s = await fetchJson("/api/settings");
-    currentRepo = s.ruleRepositoryUrl || "";
-    mirror = s.rulesMirror || (s.enableGitProxy ? "gitcode" : "direct");
-    updateRepoNote();
-  } catch (_) { updateRepoNote(); }
+  await loadSettings();
+  const s = settingsSnapshot();
+  currentRepo = s.ruleRepositoryUrl || "";
+  mirror = s.rulesMirror || (s.enableGitProxy ? "gitcode" : "direct");
+  updateRepoNote();
   await load(false);
 }
 
@@ -3488,6 +3794,1389 @@ function startCaptchaFlow(pluginName, keyword, onDone) {
   });
 }
 
+// ============================================================
+// 本地偏好（player.js 共用 localStorage schema，SETTINGS_SPEC 2.2）
+// 键名：playerPrefs / danmakuConfig / playerShortcuts（保持与 player.js 完全一致）
+// ============================================================
+const PLAYER_PREF_DEFAULTS = {
+  rate: 1.0,
+  fit: "contain",
+  skip: 80,
+  volume: 1.0,
+  muted: false,
+  autoNext: true,
+  autoPlay: true,
+  playResume: true,
+  privateMode: false,
+  brightness: 1.0,
+  pauseOnDanmakuEdit: null,
+  arrowKeySkipTime: 10,
+  longPressRate: 2.0,
+  controllerHideMs: 4000,
+  showPlayerError: true,
+  playerDebugMode: false,
+  playerLogLevel: 2,
+  disableAnimations: false,
+  brightnessVolumeGesture: true,
+};
+function clampNumber(v, min, max, fallback, int) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  const c = Math.min(max, Math.max(min, n));
+  return int ? Math.round(c) : c;
+}
+function isTouchPrimaryDevice() {
+  try { return !window.matchMedia("(hover: hover) and (pointer: fine)").matches; } catch (_) { return false; }
+}
+function defaultPlayerPrefs() {
+  return Object.assign({}, PLAYER_PREF_DEFAULTS, { pauseOnDanmakuEdit: isTouchPrimaryDevice() });
+}
+function readStoredObject(key) {
+  try {
+    const raw = JSON.parse(localStorage.getItem(key) || "{}");
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  } catch (_) { return {}; }
+}
+function loadPlayerPrefs() {
+  const stored = readStoredObject("playerPrefs");
+  const out = Object.assign({}, defaultPlayerPrefs(), stored);
+  const rate = Number(out.rate);
+  out.rate = Number.isFinite(rate) && rate >= 0.25 && rate <= 3 ? Math.round(rate * 100) / 100 : 1.0;
+  out.fit = ["contain", "cover", "fill", "4:3"].includes(out.fit) ? out.fit : "contain";
+  out.skip = Math.round(clampNumber(out.skip, 10, 300, 80));
+  out.volume = clampNumber(out.volume, 0, 1, 1.0);
+  out.muted = !!out.muted;
+  out.autoNext = out.autoNext !== false;
+  out.autoPlay = out.autoPlay !== false;
+  out.playResume = out.playResume !== false;
+  out.privateMode = !!out.privateMode;
+  out.brightness = clampNumber(out.brightness, 0.15, 1, 1.0);
+  if (out.pauseOnDanmakuEdit == null) out.pauseOnDanmakuEdit = isTouchPrimaryDevice();
+  out.pauseOnDanmakuEdit = !!out.pauseOnDanmakuEdit;
+  out.arrowKeySkipTime = Math.round(clampNumber(out.arrowKeySkipTime, 0, 15, 10));
+  out.longPressRate = Math.round(clampNumber(out.longPressRate, 1.25, 3, 2.0) * 100) / 100;
+  out.controllerHideMs = clampNumber(Math.round(clampNumber(out.controllerHideMs, 1500, 15000, 4000) / 500) * 500, 1500, 15000, 4000);
+  out.showPlayerError = out.showPlayerError !== false;
+  out.playerDebugMode = !!out.playerDebugMode;
+  out.playerLogLevel = Math.round(clampNumber(out.playerLogLevel, 0, 3, 2));
+  out.disableAnimations = !!out.disableAnimations;
+  out.brightnessVolumeGesture = out.brightnessVolumeGesture !== false;
+  return out;
+}
+function savePlayerPrefs(patch) {
+  const next = Object.assign({}, loadPlayerPrefs(), patch);
+  try { localStorage.setItem("playerPrefs", JSON.stringify(next)); } catch (_) {}
+  return next;
+}
+// 仅重置播放行为/参数/诊断，保留音量、静音、亮度与未知会话字段
+function resetPlayerPrefsToDefaults() {
+  const cur = loadPlayerPrefs();
+  const stored = readStoredObject("playerPrefs");
+  const next = Object.assign({}, defaultPlayerPrefs(), {
+    volume: cur.volume,
+    muted: cur.muted,
+    brightness: cur.brightness,
+  });
+  for (const k of Object.keys(stored)) {
+    if (!(k in PLAYER_PREF_DEFAULTS)) next[k] = stored[k];
+  }
+  try { localStorage.setItem("playerPrefs", JSON.stringify(next)); } catch (_) {}
+  return next;
+}
+function formatSpeedValue(v) {
+  return Number(v).toFixed(2).replace(/\.?0+$/, "") + "×";
+}
+
+// 弹幕时间校准（与 player.js / 上游一致）：整数秒 -180..180，正值=延后，负值=提前。
+// 旧版 Web 的 timeOffset 正值=提前，因此 timeOffsetVersion !== 2 时取反一次并升级为 version 2。
+const DANMAKU_TIME_OFFSET_VERSION = 2;
+const DANMAKU_TIME_OFFSET_MIN = -180;
+const DANMAKU_TIME_OFFSET_MAX = 180;
+const DANMAKU_CONFIG_DEFAULTS = {
+  enabled: true,
+  fontSize: null,
+  opacity: 1.0,
+  area: 1.0,
+  lineHeight: 1.6,
+  duration: 8.0,
+  followSpeed: true,
+  showScroll: true,
+  showTop: true,
+  showBottom: false,
+  border: true,
+  borderSize: 1.5,
+  color: true,
+  fontWeight: 6,
+  timeOffset: 0,
+  timeOffsetVersion: DANMAKU_TIME_OFFSET_VERSION,
+  shield: [],
+};
+function normalizeDanmakuTimeOffset(value) {
+  let n = Number(value);
+  if (!Number.isFinite(n)) n = 0;
+  n = Math.round(n);
+  if (n < DANMAKU_TIME_OFFSET_MIN) n = DANMAKU_TIME_OFFSET_MIN;
+  if (n > DANMAKU_TIME_OFFSET_MAX) n = DANMAKU_TIME_OFFSET_MAX;
+  return n === 0 ? 0 : n;
+}
+// 与 player.js 迁移逐字节一致：严格 timeOffsetVersion !== 2 → 旧版取反 → round → clamp ±180
+function migrateDanmakuTimeOffset(stored) {
+  const s = stored || {};
+  let raw = Number(s.timeOffset);
+  if (!Number.isFinite(raw)) raw = 0;
+  if (s.timeOffsetVersion !== DANMAKU_TIME_OFFSET_VERSION) raw = -raw;
+  return normalizeDanmakuTimeOffset(raw);
+}
+// 显示：0 → 与视频同步；>0 → 延后 mm:ss；<0 → 提前 mm:ss
+function formatDanmakuTimeOffset(offset) {
+  const v = normalizeDanmakuTimeOffset(offset);
+  if (v === 0) return "与视频同步";
+  const abs = Math.abs(v);
+  const mm = String(Math.floor(abs / 60)).padStart(2, "0");
+  const ss = String(abs % 60).padStart(2, "0");
+  return (v > 0 ? "延后 " : "提前 ") + mm + ":" + ss;
+}
+function defaultDanmakuConfig() {
+  return Object.assign({}, DANMAKU_CONFIG_DEFAULTS, { fontSize: isTouchPrimaryDevice() ? 16 : 25 });
+}
+function loadDanmakuConfig() {
+  const stored = readStoredObject("danmakuConfig");
+  const base = defaultDanmakuConfig();
+  const out = Object.assign({}, base, stored);
+  // 旧版字段：speed = 滚动时长；兼容迁移（保留原字段，duration 优先）
+  if (stored.duration == null && stored.speed != null) out.duration = Number(stored.speed) || base.duration;
+  out.shield = Array.isArray(out.shield)
+    ? out.shield.map((x) => String(x == null ? "" : x)).filter((x) => x.trim() !== "")
+    : [];
+  out.fontSize = clampNumber(out.fontSize, 10, 48, base.fontSize);
+  out.opacity = clampNumber(out.opacity, 0.1, 1, base.opacity);
+  out.area = clampNumber(out.area, 0.1, 1, base.area);
+  out.lineHeight = clampNumber(out.lineHeight, 0, 3, base.lineHeight);
+  out.duration = clampNumber(out.duration, 2, 16, base.duration);
+  out.borderSize = clampNumber(out.borderSize, 0.5, 4, base.borderSize);
+  out.fontWeight = Math.round(clampNumber(out.fontWeight, 1, 9, base.fontWeight));
+  // 旧数据迁移（只翻转一次；version 2 的整数原样保留）
+  out.timeOffset = migrateDanmakuTimeOffset(stored);
+  out.timeOffsetVersion = DANMAKU_TIME_OFFSET_VERSION;
+  out.enabled = out.enabled !== false;
+  out.followSpeed = out.followSpeed !== false;
+  out.showScroll = out.showScroll !== false;
+  out.showTop = out.showTop !== false;
+  out.showBottom = out.showBottom === true;
+  out.border = out.border !== false;
+  out.color = out.color !== false;
+  return out;
+}
+function saveDanmakuConfig(patch) {
+  const next = Object.assign({}, loadDanmakuConfig(), patch);
+  // 始终写整数秒 + version 2，确保与 player.js 互读幂等
+  next.timeOffset = normalizeDanmakuTimeOffset(next.timeOffset);
+  next.timeOffsetVersion = DANMAKU_TIME_OFFSET_VERSION;
+  try { localStorage.setItem("danmakuConfig", JSON.stringify(next)); } catch (_) {}
+  return next;
+}
+function resetDanmakuConfigToDefaults() {
+  const stored = readStoredObject("danmakuConfig");
+  const next = defaultDanmakuConfig();
+  next.timeOffset = 0;
+  next.timeOffsetVersion = DANMAKU_TIME_OFFSET_VERSION;
+  for (const k of Object.keys(stored)) {
+    if (!(k in DANMAKU_CONFIG_DEFAULTS) && k !== "speed") next[k] = stored[k];
+  }
+  try { localStorage.setItem("danmakuConfig", JSON.stringify(next)); } catch (_) {}
+  return next;
+}
+// 旧版弹幕配置迁移写回：旧版（timeOffsetVersion !== 2）取反一次；version 2 但值非规范
+// （小数/越界/非数字）时也规整写回。已是规范 version 2 则不写，避免每次启动重复写/二次翻转。
+function migrateStoredDanmakuConfigIfNeeded() {
+  let raw = null;
+  try { raw = JSON.parse(localStorage.getItem("danmakuConfig") || "null"); } catch (_) { return false; }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const migrated = loadDanmakuConfig();
+  if (raw.timeOffsetVersion === DANMAKU_TIME_OFFSET_VERSION && raw.timeOffset === migrated.timeOffset) return false;
+  try {
+    localStorage.setItem("danmakuConfig", JSON.stringify(migrated));
+    return true;
+  } catch (_) { return false; }
+}
+
+// 快捷键：与 player.js KP_SHORTCUT_DEFAULTS 对齐；空数组 = 该操作不绑定
+const SHORTCUT_GROUPS = [
+  { title: "播放控制", actions: [
+    { id: "playorpause", label: "播放 / 暂停", desc: "切换播放与暂停", default: [" "] },
+    { id: "forward", label: "快进 / 长按倍速", desc: "点按快进，按住临时使用长按倍速", default: ["ArrowRight"] },
+    { id: "rewind", label: "快退", desc: "点按或按住持续快退", default: ["ArrowLeft"] },
+    { id: "skip", label: "跳过", desc: "按跳过时长快进", default: ["K"] },
+    { id: "next", label: "下一集", desc: "切换到下一集", default: ["N"] },
+    { id: "prev", label: "上一集", desc: "切换到上一集", default: ["P"] },
+  ] },
+  { title: "音量", actions: [
+    { id: "volumeup", label: "音量加", desc: "提高音量", default: ["ArrowUp"] },
+    { id: "volumedown", label: "音量减", desc: "降低音量", default: ["ArrowDown"] },
+    { id: "togglemute", label: "静音", desc: "切换静音", default: ["M"] },
+  ] },
+  { title: "画面与弹幕", actions: [
+    { id: "fullscreen", label: "全屏", desc: "进入全屏播放", default: ["F"] },
+    { id: "exitfullscreen", label: "退出全屏", desc: "退出全屏或关闭面板", default: ["Escape"] },
+    { id: "screenshot", label: "截图", desc: "保存当前画面", default: ["S"] },
+    { id: "toggledanmaku", label: "弹幕开关", desc: "显示 / 隐藏弹幕", default: ["D"] },
+  ] },
+  { title: "倍速", actions: [
+    { id: "speed1", label: "倍速：1x", desc: "切换到 1 倍速", default: ["1"] },
+    { id: "speed2", label: "倍速：2x", desc: "切换到 2 倍速", default: ["2"] },
+    { id: "speed3", label: "倍速：3x", desc: "切换到 3 倍速", default: ["3"] },
+    { id: "speedup", label: "倍速加", desc: "提高一档倍速", default: ["X"] },
+    { id: "speeddown", label: "倍速减", desc: "降低一档倍速", default: ["Z"] },
+  ] },
+];
+const SHORTCUT_ACTIONS = SHORTCUT_GROUPS.flatMap((g) => g.actions);
+const SHORTCUT_NAMES = {};
+for (const a of SHORTCUT_ACTIONS) SHORTCUT_NAMES[a.id] = a.label;
+const SHORTCUT_KEY_ALIASES = {
+  "Arrow Right": "ArrowRight", "Arrow Left": "ArrowLeft", "Arrow Up": "ArrowUp", "Arrow Down": "ArrowDown",
+  "Space": " ", "Spacebar": " ", "Esc": "Escape",
+};
+function normalizeShortcutKey(raw) {
+  if (raw == null) return "";
+  let k = String(raw);
+  if (!k) return "";
+  if (Object.prototype.hasOwnProperty.call(SHORTCUT_KEY_ALIASES, k)) k = SHORTCUT_KEY_ALIASES[k];
+  if (k === " ") return " ";
+  if (k.length === 1) return k.toUpperCase();
+  return k;
+}
+function isModifierOnlyKey(k) {
+  return ["Shift", "Control", "Alt", "Meta", "CapsLock", "NumLock", "ScrollLock", "AltGraph", "OS", "Fn", "FnLock", "Symbol", "SymbolLock", "Hyper", "Super"].includes(k);
+}
+function shortcutKeyLabel(k) {
+  const map = {
+    " ": "空格", ArrowUp: "↑", ArrowDown: "↓", ArrowLeft: "←", ArrowRight: "→",
+    Enter: "回车", Escape: "Esc", Backspace: "退格", Tab: "Tab", Delete: "Del", Insert: "Ins",
+    Home: "Home", End: "End", PageUp: "PgUp", PageDown: "PgDn",
+  };
+  if (map[k]) return map[k];
+  return k.length === 1 ? k.toUpperCase() : k;
+}
+function loadShortcuts() {
+  const stored = readStoredObject("playerShortcuts");
+  const out = {};
+  for (const a of SHORTCUT_ACTIONS) {
+    const raw = stored[a.id];
+    if (Array.isArray(raw)) {
+      const keys = [];
+      for (const k of raw) {
+        const norm = normalizeShortcutKey(k);
+        if (norm && !keys.includes(norm)) keys.push(norm);
+      }
+      out[a.id] = keys; // 空数组 = 该操作不绑定
+    } else {
+      out[a.id] = a.default.slice();
+    }
+  }
+  return out;
+}
+function saveShortcuts(map) {
+  const stored = readStoredObject("playerShortcuts");
+  const next = Object.assign({}, stored);
+  for (const a of SHORTCUT_ACTIONS) {
+    if (Array.isArray(map[a.id])) next[a.id] = map[a.id].slice();
+  }
+  try { localStorage.setItem("playerShortcuts", JSON.stringify(next)); } catch (_) {}
+  return next;
+}
+
+// ====== 外观配色（与 backend web_settings.dart / 上游 colorThemeTypes 对齐） ======
+const THEME_COLOR_PRESETS = [
+  { value: "default", label: "默认", color: "#4CAF50" },
+  { value: "ff009688", label: "青色", color: "#009688" },
+  { value: "ff2196f3", label: "蓝色", color: "#2196F3" },
+  { value: "ff3f51b5", label: "靛蓝色", color: "#3F51B5" },
+  { value: "ff6750a4", label: "紫罗兰色", color: "#6750A4" },
+  { value: "ffe91e63", label: "粉红色", color: "#E91E63" },
+  { value: "ffffeb3b", label: "黄色", color: "#FFEB3B" },
+  { value: "ffff9800", label: "橙色", color: "#FF9800" },
+  { value: "ffff5722", label: "深橙色", color: "#FF5722" },
+];
+function normalizeThemeColorValue(v) {
+  if (v == null || v === "" || v === "default") return "default";
+  let hex = String(v).trim().replace(/^#/, "").toLowerCase();
+  if (/^[0-9a-f]{6}$/.test(hex)) hex = "ff" + hex;
+  if (!/^[0-9a-f]{8}$/.test(hex)) return "default";
+  // 桌面端跟随可能存 ff4caf50（默认绿）；高亮「默认」色块，但服务端值保持原样
+  if (hex === "ff4caf50") return "default";
+  return THEME_COLOR_PRESETS.some((p) => p.value === hex) ? hex : "custom";
+}
+function isLightHex(hex) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex || "");
+  if (!m) return false;
+  const n = parseInt(m[1], 16);
+  const r = (n >> 16) & 0xff, g = (n >> 8) & 0xff, b = n & 0xff;
+  return (0.299 * r + 0.587 * g + 0.114 * b) > 170;
+}
+// 与 backend ProxyUtils.isValidProxyUrl 对齐：空串或 [http(s)://]host:port
+function isValidProxyUrl(value) {
+  const s = String(value || "").trim();
+  if (!s) return true;
+  let hostPort = s;
+  if (/^https?:\/\//i.test(hostPort)) hostPort = hostPort.replace(/^https?:\/\//i, "");
+  const parts = hostPort.split(":");
+  if (parts.length !== 2) return false;
+  if (!parts[0]) return false;
+  if (!/^\d+$/.test(parts[1])) return false;
+  const port = parseInt(parts[1], 10);
+  return port > 0 && port <= 65535;
+}
+
+// ====== 设置中心公共工具 ======
+const PAGE_CLEANUPS = [];
+function registerPageCleanup(fn) { if (typeof fn === "function") PAGE_CLEANUPS.push(fn); }
+function runPageCleanups() {
+  while (PAGE_CLEANUPS.length) {
+    const fn = PAGE_CLEANUPS.pop();
+    try { fn(); } catch (_) {}
+  }
+}
+function settingsScaffold(title, opts) {
+  opts = opts || {};
+  $app.innerHTML = "";
+  renderNavRail("");
+  window.scrollTo(0, 0);
+  const bar = appBar({ title, back: true, compact: !opts.large });
+  const page = el("div", { class: "page narrow settings-page" + (opts.cls ? " " + opts.cls : "") });
+  $app.append(bar, page);
+  return page;
+}
+function settingsIntro(text) {
+  return el("div", { class: "settings-intro" }, text);
+}
+function settingsFootNote(text) {
+  return el("div", { class: "settings-note" }, iconSvg("info_outline"), el("span", {}, text));
+}
+function settingsOfflineBanner(onRetry) {
+  if (KZ_SETTINGS_STATE.serverOk) return null;
+  const text = KZ_SETTINGS_STATE.fromCache
+    ? "无法连接服务器，当前显示本地缓存的设置；修改可能无法保存。"
+    : "无法连接服务器，当前显示默认设置；修改可能无法保存。";
+  return el("div", { class: "settings-banner", role: "status" },
+    iconSvg("cloud_off"),
+    el("div", { class: "banner-text" }, text),
+    button("重试", { small: true, icon: "refresh", onclick: onRetry }));
+}
+async function retrySettings(onReload) {
+  await loadSettings();
+  toast(KZ_SETTINGS_STATE.serverOk ? "已获取最新设置" : "仍然无法连接服务器");
+  onReload();
+}
+// 服务端设置页统一容错：启动时加载失败则进入页面时再补拉一次，成功后重绘；仍失败则 toast 提示
+function refreshServerSettingsOnEnter(render) {
+  if (KZ_SETTINGS_STATE.serverOk) return;
+  loadSettings().then(() => {
+    if (KZ_SETTINGS_STATE.serverOk) { render(); return; }
+    toast(KZ_SETTINGS_STATE.fromCache ? "无法连接服务器，正在显示缓存的设置" : "无法连接服务器，正在显示默认设置");
+  });
+}
+// 旧本地偏好迁移：webThemeMode → 服务端 themeMode；collectLayout → 服务端 defaultCollectLayout；
+// 旧版 danmakuConfig.timeOffset 语义翻转一次（timeOffsetVersion=2 写回，幂等）。
+async function migrateLegacyClientPrefs() {
+  migrateStoredDanmakuConfigIfNeeded();
+  let themeChanged = false;
+  const legacyMode = localStorage.getItem("webThemeMode");
+  if (legacyMode) {
+    if (THEME_MODES.includes(legacyMode)) {
+      try {
+        await putServerSettings({ themeMode: legacyMode });
+        localStorage.removeItem("webThemeMode");
+        themeChanged = true;
+      } catch (_) { /* 失败保留，下次启动重试 */ }
+    } else {
+      localStorage.removeItem("webThemeMode");
+    }
+  }
+  const legacyLayout = localStorage.getItem("collectLayout");
+  if (legacyLayout) {
+    if (legacyLayout === "grid" && settingsSnapshot().defaultCollectLayout !== "grid") {
+      try {
+        await putServerSettings({ defaultCollectLayout: "grid" });
+        localStorage.removeItem("collectLayout");
+      } catch (_) { /* 失败保留，下次启动重试 */ }
+    } else {
+      localStorage.removeItem("collectLayout");
+    }
+  }
+  if (themeChanged) await loadTheme();
+}
+
+// 本地缓存清理清单（保留 deviceId、服务端设置缓存 kzSettingsCache 与服务端数据）
+const CLEARABLE_LOCAL_KEYS = [
+  { key: "playerPrefs", label: "播放偏好（倍速、比例、跳过时长等）" },
+  { key: "danmakuConfig", label: "弹幕样式、时间校准与屏蔽规则" },
+  { key: "playerShortcuts", label: "播放器按键映射" },
+  { key: "danmakuSearchHistory", label: "弹幕检索历史" },
+  { key: "danmakuManualSources", label: "手动固定的弹幕源" },
+  { key: "searchHistory", label: "搜索历史" },
+  { key: "timelineSortType", label: "时间表排序方式" },
+  { key: "timelineFilterAbandoned", label: "时间表筛选：隐藏已抛弃" },
+  { key: "timelineFilterWatched", label: "时间表筛选：隐藏已看过" },
+  { key: "timelineFilterWatching", label: "时间表筛选：只看在追" },
+  { key: "searchHideWatched", label: "搜索筛选：隐藏已看" },
+  { key: "searchHideAbandoned", label: "搜索筛选：隐藏已弃" },
+  { key: "collectActiveType", label: "追番分类选择" },
+  { key: "lastPlugin", label: "上次使用的规则" },
+  { key: "webImageMirror", label: "图片镜像开关" },
+  { key: "webThemeMode", label: "旧版外观设置（已迁移到服务端）" },
+  { key: "collectLayout", label: "旧版追番布局（已迁移到服务端）" },
+];
+function clearLocalCache() {
+  for (const item of CLEARABLE_LOCAL_KEYS) {
+    try { localStorage.removeItem(item.key); } catch (_) {}
+  }
+  // 复位内存态，避免当前会话继续使用旧偏好
+  APP_SETTINGS.imageMirror = true;
+  TIMELINE_STATE.sortType = 3;
+  TIMELINE_STATE.filterAbandoned = TIMELINE_STATE.filterWatched = TIMELINE_STATE.filterOnlyWatching = false;
+  SEARCH_STATE.hideWatched = false;
+  SEARCH_STATE.hideAbandoned = false;
+  COLLECT_LAYOUT_SESSION.layout = null;
+  COLLECT_LAYOUT_SESSION.defaultKey = null;
+}
+
+// ============================================================
+// 设置中心：/settings 分类页 + 9 个分类页
+// ============================================================
+const SETTINGS_HUB_GROUPS = [
+  { title: "播放", desc: "播放行为、弹幕与按键", items: [
+    { path: "/settings/player", icon: "play_circle", title: "播放设置", desc: "播放行为、参数与诊断" },
+    { path: "/settings/danmaku", icon: "subtitles", title: "弹幕设置", desc: "弹幕来源、显示与样式" },
+    { path: "/settings/keyboard", icon: "keyboard", title: "操作设置", desc: "播放器按键映射" },
+  ] },
+  { title: "资源", desc: "番剧来源与规则", items: [
+    { path: "/my/rules", icon: "extension", title: "规则管理", desc: "管理番剧资源规则与规则仓库" },
+  ] },
+  { title: "应用", desc: "外观、界面、同步与网络", items: [
+    { path: "/settings/theme", icon: "palette", title: "外观设置", desc: "深色模式、配色与字体" },
+    { path: "/settings/interface", icon: "web_asset", title: "界面设置", desc: "启动页、追番布局与评分显示" },
+    { path: "/settings/sync", icon: "sync", title: "同步设置", desc: "Bangumi 账号同步" },
+    { path: "/settings/network", icon: "public", title: "网络设置", desc: "镜像、代理与图片加速" },
+  ] },
+  { title: "其他", desc: "存储、日志与关于", items: [
+    { path: "/settings/storage", icon: "storage", title: "存储与日志", desc: "本地缓存与错误日志" },
+    { path: "/settings/about", icon: "info_outline", title: "关于", desc: "版本与开源信息" },
+  ] },
+];
+
+async function renderSettingsHub() {
+  const page = settingsScaffold("设置", { large: true, cls: "settings-hub" });
+  const banner = settingsOfflineBanner(() => renderSettingsHub());
+  if (banner) page.append(banner);
+  page.append(el("div", { class: "settings-hero" },
+    el("span", { class: "settings-hero-icon", html: ICONS.settings }),
+    el("div", { class: "settings-hero-text" },
+      el("div", { class: "title" }, "KazumiWeb 设置"),
+      el("div", { class: "desc" }, "播放、弹幕、外观与网络等设置集中在这里。服务端设置保存到服务器，本机偏好保存在当前浏览器。"))));
+  const grid = el("div", { class: "settings-hub-grid" });
+  for (const group of SETTINGS_HUB_GROUPS) {
+    const rows = group.items.map((it) => splitRow(tile({
+      badge: it.icon, title: it.title, desc: it.desc, chevron: true,
+      attrs: { "data-settings-path": it.path },
+      onclick: () => go(it.path),
+    })));
+    grid.append(el("div", { class: "settings-hub-group" }, section({ title: group.title, desc: group.desc, rows })));
+  }
+  page.append(grid);
+  page.append(settingsFootNote("修改即时生效；部分播放参数与按键映射在下次进入播放页时生效。"));
+}
+
+// ---------- 播放设置 ----------
+function confirmResetPlayerPrefs(onDone) {
+  confirmSheet({
+    title: "恢复默认播放设置？",
+    desc: "播放行为、播放参数与诊断选项将恢复默认值；音量、静音与亮度状态会保留。",
+    confirmLabel: "恢复默认", icon: "refresh",
+    onConfirm: () => {
+      resetPlayerPrefsToDefaults();
+      toast("已恢复默认播放设置");
+      onDone();
+    },
+  });
+}
+async function renderSettingsPlayer() {
+  const page = settingsScaffold("播放设置");
+  const state = { prefs: loadPlayerPrefs() };
+  function render() {
+    page.innerHTML = "";
+    const banner = settingsOfflineBanner(() => retrySettings(() => render()));
+    if (banner) page.append(banner);
+    page.append(settingsIntro("播放行为、播放参数与诊断。Web 版播放内核为 HTML5 video + hls.js。"));
+    state.prefs = loadPlayerPrefs();
+    const p = state.prefs;
+    const setPref = (patch, msg) => {
+      state.prefs = savePlayerPrefs(patch);
+      if (msg) toast(msg);
+    };
+    // 播放行为
+    page.append(section({
+      title: "播放行为",
+      rows: [
+        splitRow(switchTile({ icon: "play_arrow", title: "自动播放", desc: "解析完成后自动开始播放", checked: p.autoPlay, attrs: { "data-setting": "autoPlay" }, onChange: (v) => setPref({ autoPlay: v }) })),
+        splitRow(switchTile({ icon: "skip_next", title: "自动连播", desc: "当前集结束后自动播放下一集", checked: p.autoNext, attrs: { "data-setting": "autoNext" }, onChange: (v) => setPref({ autoNext: v }) })),
+        splitRow(switchTile({ icon: "history", title: "自动跳转上次位置", desc: "打开剧集时续播到上次观看位置", checked: p.playResume, attrs: { "data-setting": "playResume" }, onChange: (v) => setPref({ playResume: v }) })),
+        splitRow(switchTile({ icon: "filter_alt_off", title: "广告过滤", desc: "强制启用规则中的广告过滤（部分片源可跳过贴片）", checked: !!settingValue("forceAdBlocker"), attrs: { "data-setting": "forceAdBlocker" }, onChange: async (v) => {
+          try { await putServerSettings({ forceAdBlocker: v }); toast(v ? "已开启广告过滤" : "已关闭广告过滤"); }
+          catch (e) { toast("保存失败：" + e.message); render(); }
+        } })),
+        splitRow(switchTile({ icon: "lock", title: "隐身模式", desc: "不上报观看进度，也不从历史记录续播", checked: p.privateMode, attrs: { "data-setting": "privateMode" }, onChange: (v) => setPref({ privateMode: v }) })),
+        splitRow(switchTile({ icon: "tune", title: "滑动手势", desc: "触摸屏上下滑动调节亮度与音量", checked: p.brightnessVolumeGesture, attrs: { "data-setting": "brightnessVolumeGesture" }, onChange: (v) => setPref({ brightnessVolumeGesture: v }) })),
+        splitRow(switchTile({ icon: "speed", title: "禁用过渡动画", desc: "关闭播放器控制栏与面板的过渡动画", checked: p.disableAnimations, attrs: { "data-setting": "disableAnimations" }, onChange: (v) => setPref({ disableAnimations: v }) })),
+      ],
+    }));
+    // 播放参数
+    const fitOptions = [
+      { value: "contain", label: "自动" },
+      { value: "cover", label: "裁切填充" },
+      { value: "fill", label: "拉伸填充" },
+      { value: "4:3", label: "4:3" },
+    ];
+    page.append(section({
+      title: "播放参数",
+      desc: "参数在下次进入播放页时生效",
+      rows: [
+        splitRow(sliderTile({ label: "默认倍速", min: 0.25, max: 3, step: 0.25, value: p.rate, format: formatSpeedValue, attrs: { "data-setting": "rate" }, onInput: (v) => setPref({ rate: v }) })),
+        splitRow(sliderTile({ label: "长按倍速", min: 1.25, max: 3, step: 0.25, value: p.longPressRate, format: formatSpeedValue, attrs: { "data-setting": "longPressRate" }, onInput: (v) => setPref({ longPressRate: v }) })),
+        splitRow(sliderTile({ label: "方向键快进 / 快退", min: 0, max: 15, step: 1, value: p.arrowKeySkipTime, format: (v) => v + " 秒", attrs: { "data-setting": "arrowKeySkipTime" }, onInput: (v) => setPref({ arrowKeySkipTime: v }) })),
+        splitRow(sliderTile({ label: "跳过时长", min: 10, max: 300, step: 5, value: p.skip, format: (v) => v + " 秒", attrs: { "data-setting": "skip" }, onInput: (v) => setPref({ skip: v }) })),
+        splitRow(sliderTile({ label: "控制栏自动隐藏", min: 1500, max: 15000, step: 500, value: p.controllerHideMs, format: (v) => (v / 1000).toFixed(1).replace(/\.0$/, "") + " 秒", attrs: { "data-setting": "controllerHideMs" }, onInput: (v) => setPref({ controllerHideMs: v }) })),
+        splitRow(el("div", { class: "slider-tile choice-tile", "data-setting": "fit" },
+          el("div", { class: "slider-head" }, el("span", { class: "slider-label" }, "默认视频比例")),
+          choiceChips(fitOptions, p.fit, (v) => { setPref({ fit: v }, "默认视频比例已保存"); render(); }))),
+      ],
+    }));
+    // 诊断
+    const logLevels = [{ value: 0, label: "关闭" }, { value: 1, label: "错误" }, { value: 2, label: "信息" }, { value: 3, label: "调试" }];
+    page.append(section({
+      title: "诊断",
+      desc: "用于排查播放问题",
+      rows: [
+        splitRow(switchTile({ icon: "error_outline", title: "详细错误提示", desc: "播放失败时显示具体错误信息；关闭后仅显示友好提示", checked: p.showPlayerError, attrs: { "data-setting": "showPlayerError" }, onChange: (v) => setPref({ showPlayerError: v }) })),
+        splitRow(switchTile({ icon: "bug_report", title: "调试模式", desc: "强制输出调试日志（等效日志等级 3）", checked: p.playerDebugMode, attrs: { "data-setting": "playerDebugMode" }, onChange: (v) => { setPref({ playerDebugMode: v }); render(); } })),
+        splitRow(el("div", { class: "slider-tile choice-tile", "data-setting": "playerLogLevel" },
+          el("div", { class: "slider-head" }, el("span", { class: "slider-label" }, "日志等级"),
+            p.playerDebugMode ? el("span", { class: "c-variant t-body-small" }, "调试模式生效中") : null),
+          choiceChips(logLevels, p.playerLogLevel, (v) => { setPref({ playerLogLevel: v }, "日志等级已保存"); render(); }))),
+      ],
+    }));
+    page.append(section({
+      title: "恢复默认",
+      rows: [splitRow(tile({ icon: "refresh", title: "恢复默认播放设置", desc: "重置播放行为、播放参数与诊断选项，保留音量与静音状态", chevron: true, onclick: () => confirmResetPlayerPrefs(render) }))],
+    }));
+    page.append(settingsFootNote("Web 版播放内核为 HTML5 video + hls.js；硬件解码、渲染器、超分辨率、后台播放等桌面端能力不适用。"));
+  }
+  render();
+  refreshServerSettingsOnEnter(render);
+}
+
+// 弹幕时间校准卡片（设置中心）：0=与视频同步；正=延后（弹幕晚出现）；负=提前（弹幕早出现）
+function buildDanmakuCalibrationCard(initialOffset, onChange) {
+  let offset = normalizeDanmakuTimeOffset(initialOffset);
+  const card = el("div", { class: "calib-card", "data-testid": "danmaku-calibration" });
+  const minusBtn = button("−1 秒", { variant: "tonal", small: true, cls: "calib-step" });
+  minusBtn.setAttribute("aria-label", "提前 1 秒");
+  minusBtn.title = "提前 1 秒";
+  minusBtn.dataset.offsetDelta = "-1";
+  const plusBtn = button("+1 秒", { variant: "tonal", small: true, cls: "calib-step" });
+  plusBtn.setAttribute("aria-label", "延后 1 秒");
+  plusBtn.title = "延后 1 秒";
+  plusBtn.dataset.offsetDelta = "1";
+  const status = el("div", { class: "calib-status", "data-testid": "danmaku-time-offset", role: "status", "aria-live": "polite" });
+  const slider = el("input", {
+    type: "range",
+    min: String(DANMAKU_TIME_OFFSET_MIN),
+    max: String(DANMAKU_TIME_OFFSET_MAX),
+    step: "10",
+    "aria-label": "弹幕时间校准（秒）",
+    "data-setting": "timeOffset",
+  });
+  const rangeLabels = el("div", { class: "calib-range-labels" },
+    el("span", {}, "提前 3 分钟"), el("span", {}, "延后 3 分钟"));
+  const resetBtn = button("恢复同步", { variant: "text", small: true, icon: "sync", cls: "calib-reset" });
+  resetBtn.title = "恢复同步（偏移归零）";
+  card.append(
+    el("div", { class: "calib-top" }, minusBtn, status, plusBtn),
+    el("div", { class: "calib-range" }, slider, rangeLabels),
+    el("div", { class: "calib-actions" }, resetBtn));
+
+  function syncUI() {
+    offset = normalizeDanmakuTimeOffset(offset);
+    const label = formatDanmakuTimeOffset(offset);
+    const synced = offset === 0;
+    status.innerHTML = "";
+    status.dataset.offset = String(offset);
+    status.dataset.label = label;
+    status.setAttribute("aria-label", label);
+    status.classList.toggle("is-synced", synced);
+    if (synced) {
+      status.append(el("div", { class: "calib-state is-synced" }, "与视频同步"));
+    } else {
+      const abs = Math.abs(offset);
+      const mm = String(Math.floor(abs / 60)).padStart(2, "0");
+      const ss = String(abs % 60).padStart(2, "0");
+      status.append(
+        el("div", { class: "calib-state" }, offset > 0 ? "延后" : "提前"),
+        el("div", { class: "calib-duration" }, mm + ":" + ss));
+    }
+    const pct = ((offset - DANMAKU_TIME_OFFSET_MIN) / (DANMAKU_TIME_OFFSET_MAX - DANMAKU_TIME_OFFSET_MIN)) * 100;
+    slider.value = String(offset);
+    slider.style.setProperty("--pct", pct + "%");
+    slider.setAttribute("aria-valuetext", label);
+    minusBtn.disabled = offset <= DANMAKU_TIME_OFFSET_MIN;
+    plusBtn.disabled = offset >= DANMAKU_TIME_OFFSET_MAX;
+    resetBtn.disabled = synced;
+  }
+  function commit(next, opts) {
+    offset = normalizeDanmakuTimeOffset(next);
+    syncUI();
+    if (onChange) onChange(offset, opts || {});
+  }
+  minusBtn.addEventListener("click", () => { if (offset > DANMAKU_TIME_OFFSET_MIN) commit(offset - 1); });
+  plusBtn.addEventListener("click", () => { if (offset < DANMAKU_TIME_OFFSET_MAX) commit(offset + 1); });
+  slider.addEventListener("input", () => { commit(Number(slider.value)); });
+  resetBtn.addEventListener("click", () => {
+    if (offset === 0) return;
+    commit(0);
+    toast("已恢复弹幕同步");
+  });
+  syncUI();
+  return card;
+}
+
+// ---------- 弹幕设置 ----------
+async function renderSettingsDanmaku() {
+  const page = settingsScaffold("弹幕设置");
+  migrateStoredDanmakuConfigIfNeeded();
+  let shieldDraft = loadDanmakuConfig().shield.join("\n");
+  function render() {
+    page.innerHTML = "";
+    const banner = settingsOfflineBanner(() => retrySettings(() => render()));
+    if (banner) page.append(banner);
+    page.append(settingsIntro("弹幕来源、显示、时间校准、样式与屏蔽规则。Web 版仅支持弹弹play 弹幕源。"));
+    let cfg = loadDanmakuConfig();
+    let prefs = loadPlayerPrefs();
+    const setCfg = (patch, msg) => { cfg = saveDanmakuConfig(patch); if (msg) toast(msg); };
+    const setPref = (patch, msg) => { prefs = savePlayerPrefs(patch); if (msg) toast(msg); };
+    // 弹幕来源
+    const chOptions = [{ value: 0, label: "不转换" }, { value: 1, label: "繁 → 简" }, { value: 2, label: "简 → 繁" }];
+    page.append(section({
+      title: "弹幕来源",
+      rows: [
+        splitRow(tile({ icon: "subtitles", title: "弹幕来源", desc: "Web 版仅支持弹弹play；多源过滤、海量弹幕与去重暂不适用", trailing: el("span", { class: "tile-value" }, "弹弹play") })),
+        splitRow(el("div", { class: "slider-tile choice-tile", "data-setting": "danmakuChConvert" },
+          el("div", { class: "slider-head" }, el("span", { class: "slider-label" }, "简繁转换"), el("span", { class: "c-variant t-body-small" }, "服务端转换")),
+          choiceChips(chOptions, Number(settingValue("danmakuChConvert")) || 0, async (v) => {
+            try { await putServerSettings({ danmakuChConvert: v }); toast("简繁转换已保存"); render(); }
+            catch (e) { toast("保存失败：" + e.message); render(); }
+          }, { setting: "danmakuChConvert" }))),
+      ],
+    }));
+    // 弹幕显示
+    page.append(section({
+      title: "弹幕显示",
+      rows: [
+        splitRow(switchTile({ icon: "subtitles", title: "默认开启弹幕", desc: "进入播放页时自动显示弹幕", checked: cfg.enabled, attrs: { "data-setting": "danmakuEnabled" }, onChange: (v) => setCfg({ enabled: v }) })),
+        splitRow(sliderTile({ label: "显示区域", min: 0.1, max: 1, step: 0.05, value: cfg.area, format: (v) => Math.round(v * 100) + "%", onInput: (v) => setCfg({ area: v }) })),
+        splitRow(sliderTile({ label: "停留时间", min: 2, max: 16, step: 0.5, value: cfg.duration, format: (v) => v + " 秒", onInput: (v) => setCfg({ duration: v }) })),
+        splitRow(sliderTile({ label: "行间距", min: 0, max: 3, step: 0.1, value: cfg.lineHeight, format: (v) => v.toFixed(1), onInput: (v) => setCfg({ lineHeight: v }) })),
+        splitRow(switchTile({ icon: "speed", title: "跟随倍速", desc: "弹幕移动速度随播放倍速变化", checked: cfg.followSpeed, onChange: (v) => setCfg({ followSpeed: v }) })),
+        splitRow(switchTile({ icon: "subtitles", title: "滚动弹幕", desc: "显示从右向左滚动的弹幕", checked: cfg.showScroll, onChange: (v) => setCfg({ showScroll: v }) })),
+        splitRow(switchTile({ icon: "arrow_upward", title: "顶部弹幕", desc: "显示固定在顶部的弹幕", checked: cfg.showTop, onChange: (v) => setCfg({ showTop: v }) })),
+        splitRow(switchTile({ icon: "arrow_forward", title: "底部弹幕", desc: "显示固定在底部的弹幕", checked: cfg.showBottom, onChange: (v) => setCfg({ showBottom: v }) })),
+        splitRow(switchTile({ icon: "pause", title: "编辑弹幕时暂停", desc: "打开弹幕输入框或编辑弹幕时自动暂停播放", checked: !!prefs.pauseOnDanmakuEdit, attrs: { "data-setting": "pauseOnDanmakuEdit" }, onChange: (v) => setPref({ pauseOnDanmakuEdit: v }) })),
+      ],
+    }));
+    // 弹幕时间校准（-180..180 整数秒；正=延后，负=提前；与 player.js / 上游语义一致）
+    page.append(section({
+      title: "弹幕时间校准",
+      desc: "弹幕出现太早就延后，太晚就提前。",
+      body: buildDanmakuCalibrationCard(cfg.timeOffset, (next) => {
+        cfg = saveDanmakuConfig({ timeOffset: next });
+      }),
+      foot: "不同片源剪辑、OP/ED 或广告过滤会改变视频时间轴，可能产生固定偏移；自动匹配错误可在播放页切换弹幕源。",
+    }));
+    // 弹幕样式
+    page.append(section({
+      title: "弹幕样式",
+      rows: [
+        splitRow(switchTile({ icon: "edit", title: "弹幕描边", desc: "为弹幕文字添加描边以提升可读性", checked: cfg.border, onChange: (v) => setCfg({ border: v }) })),
+        splitRow(sliderTile({ label: "描边粗细", min: 0.5, max: 4, step: 0.5, value: cfg.borderSize, format: (v) => v.toFixed(1), onInput: (v) => setCfg({ borderSize: v }) })),
+        splitRow(switchTile({ icon: "palette", title: "彩色弹幕", desc: "关闭后非本地回显弹幕统一显示为白色", checked: cfg.color, onChange: (v) => setCfg({ color: v }) })),
+        splitRow(sliderTile({ label: "字体大小", min: 10, max: 48, step: 1, value: cfg.fontSize, format: (v) => Math.round(v) + " px", onInput: (v) => setCfg({ fontSize: v }) })),
+        splitRow(sliderTile({ label: "字体字重", min: 1, max: 9, step: 1, value: cfg.fontWeight, format: (v) => v + "（" + (v * 100) + "）", onInput: (v) => setCfg({ fontWeight: v }) })),
+        splitRow(sliderTile({ label: "不透明度", min: 0.1, max: 1, step: 0.05, value: cfg.opacity, format: (v) => Math.round(v * 100) + "%", onInput: (v) => setCfg({ opacity: v }) })),
+      ],
+    }));
+    // 弹幕屏蔽（textarea：每行一个关键词或 /regex/）
+    const ta = el("textarea", { class: "text-field shield-editor", rows: "5", placeholder: "每行一个关键词，或使用 /正则/ 匹配，例如：\n剧透\n/^广告/" });
+    ta.value = shieldDraft;
+    const hint = el("div", { class: "field-hint" }, "");
+    hint.style.color = "var(--on-surface-variant)";
+    hint.textContent = "每行一条；以 / 开头结尾的条目按正则表达式匹配，其余按关键词包含匹配。";
+    const validateShield = (text) => {
+      const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      for (const line of lines) {
+        if (line.length >= 2 && line.startsWith("/") && line.endsWith("/")) {
+          try { new RegExp(line.slice(1, -1)); }
+          catch (e) { return { error: "正则表达式无效：" + line + "（" + e.message + "）", lines: null }; }
+        }
+      }
+      return { error: "", lines };
+    };
+    const saveShieldBtn = button("保存屏蔽规则", { variant: "filled", icon: "done", small: true });
+    saveShieldBtn.addEventListener("click", () => {
+      const v = validateShield(ta.value);
+      if (v.error) {
+        hint.style.color = "var(--error)";
+        hint.textContent = v.error;
+        toast("屏蔽规则格式有误");
+        return;
+      }
+      cfg = saveDanmakuConfig({ shield: v.lines });
+      shieldDraft = v.lines.join("\n");
+      ta.value = shieldDraft;
+      hint.style.color = "var(--on-surface-variant)";
+      hint.textContent = v.lines.length ? "已保存 " + v.lines.length + " 条屏蔽规则" : "已清空屏蔽规则";
+      toast("屏蔽规则已保存");
+    });
+    const resetShieldBtn = button("重置", { variant: "text", small: true, onclick: () => {
+      ta.value = cfg.shield.join("\n");
+      shieldDraft = ta.value;
+      hint.style.color = "var(--on-surface-variant)";
+      hint.textContent = "已还原为上次保存的屏蔽规则";
+    } });
+    page.append(section({
+      title: "弹幕屏蔽",
+      desc: "命中关键词或正则的弹幕将被隐藏；每行一条，/regex/ 表示正则。",
+      body: el("div", { class: "shield-editor-wrap" }, ta, hint,
+        el("div", { class: "shield-actions" }, resetShieldBtn, saveShieldBtn)),
+    }));
+    // 恢复默认
+    page.append(section({
+      title: "恢复默认",
+      rows: [splitRow(tile({ icon: "refresh", title: "恢复默认弹幕设置", desc: "重置显示、时间校准、样式与屏蔽规则；编辑时暂停恢复为当前设备默认值", chevron: true, onclick: confirmResetDanmaku }))],
+    }));
+    page.append(settingsFootNote("Web 版仅支持弹弹play 弹幕源；海量弹幕、去重与多源过滤不适用；发送弹幕为本地回显，不会上传到服务器。"));
+  }
+  function confirmResetDanmaku() {
+    confirmSheet({
+      title: "恢复默认弹幕设置？",
+      desc: "弹幕显示、时间校准、样式与屏蔽规则将恢复默认值（时间校准归零、已保存的屏蔽规则会被清空）。",
+      confirmLabel: "恢复默认", icon: "refresh",
+      onConfirm: () => {
+        resetDanmakuConfigToDefaults();
+        const prefs = savePlayerPrefs({ pauseOnDanmakuEdit: isTouchPrimaryDevice() });
+        shieldDraft = "";
+        toast("已恢复默认弹幕设置");
+        render();
+      },
+    });
+  }
+  render();
+  refreshServerSettingsOnEnter(render);
+}
+
+// ---------- 操作设置（快捷键） ----------
+async function renderSettingsKeyboard() {
+  const page = settingsScaffold("操作设置");
+  let shortcuts = loadShortcuts();
+  let listening = null; // { actionId, index }，index === keys.length 表示新增
+  let keyHandler = null;
+  let pointerHandler = null;
+
+  function stopListening() {
+    if (keyHandler) { window.removeEventListener("keydown", keyHandler, true); keyHandler = null; }
+    if (pointerHandler) { document.removeEventListener("pointerdown", pointerHandler, true); pointerHandler = null; }
+    listening = null;
+  }
+  function cancelListening() {
+    if (!listening) return;
+    stopListening();
+    render();
+  }
+  registerPageCleanup(stopListening);
+
+  function startListening(actionId, index) {
+    stopListening();
+    listening = { actionId, index };
+    render();
+    keyHandler = (ev) => {
+      if (!listening) return;
+      const modifier = isModifierOnlyKey(ev.key);
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (modifier || ev.repeat) return;
+      const key = normalizeShortcutKey(ev.key);
+      if (!key) return;
+      const action = listening.actionId;
+      const idx = listening.index;
+      // 冲突检测：其他操作或其他键位已占用则 toast 且不保存
+      for (const a of SHORTCUT_ACTIONS) {
+        const keys = shortcuts[a.id] || [];
+        for (let i = 0; i < keys.length; i++) {
+          if (a.id === action && i === idx) continue;
+          if (keys[i] === key) {
+            toast("按键已被【" + a.label + "】占用，请重新输入");
+            return;
+          }
+        }
+      }
+      const nextKeys = (shortcuts[action] || []).slice();
+      if (idx >= nextKeys.length) nextKeys.push(key);
+      else nextKeys[idx] = key;
+      shortcuts[action] = nextKeys;
+      saveShortcuts(shortcuts);
+      stopListening();
+      render();
+      toast("已绑定「" + keyLabelSafe(key) + "」→ " + SHORTCUT_NAMES[action]);
+    };
+    window.addEventListener("keydown", keyHandler, true);
+    pointerHandler = (ev) => {
+      if (!listening) return;
+      const target = ev.target;
+      if (target && target.closest && target.closest(".shortcut-row")) return;
+      // 可交互元素交给各自 click 处理（如恢复默认、返回）；点击空白处才取消监听
+      if (target && target.closest && target.closest("button, a, input, textarea, select, label, .tile, .chip")) return;
+      cancelListening();
+    };
+    document.addEventListener("pointerdown", pointerHandler, true);
+  }
+  function keyLabelSafe(k) { return shortcutKeyLabel(k); }
+  function removeKey(actionId, index) {
+    if (listening) stopListening();
+    const keys = (shortcuts[actionId] || []).slice();
+    keys.splice(index, 1);
+    shortcuts[actionId] = keys;
+    saveShortcuts(shortcuts);
+    render();
+    if (!keys.length) toast("已解除「" + SHORTCUT_NAMES[actionId] + "」的全部按键");
+  }
+  function confirmResetShortcuts() {
+    if (listening) stopListening();
+    confirmSheet({
+      title: "恢复默认按键映射？",
+      desc: "所有操作将恢复为默认键位，自定义绑定会被清除。",
+      confirmLabel: "恢复默认", icon: "refresh",
+      onConfirm: () => {
+        const defaults = {};
+        for (const a of SHORTCUT_ACTIONS) defaults[a.id] = a.default.slice();
+        saveShortcuts(defaults);
+        shortcuts = loadShortcuts();
+        render();
+        toast("已恢复默认按键映射");
+      },
+    });
+  }
+  function buildShortcutRow(action) {
+    const keys = shortcuts[action.id] || [];
+    const listeningHere = listening && listening.actionId === action.id;
+    const caps = el("div", { class: "keycaps" });
+    if (!keys.length && !listeningHere) caps.append(el("span", { class: "keycap-empty" }, "未绑定"));
+    keys.forEach((k, i) => {
+      const listeningThis = listeningHere && listening.index === i;
+      caps.append(el("button", {
+        class: "keycap sl" + (listeningThis ? " is-listening" : ""),
+        type: "button",
+        title: listeningThis ? "按下新按键，或点击取消" : "点击重绑（当前：" + shortcutKeyLabel(k) + "）",
+        "data-action": action.id,
+        "data-key-index": String(i),
+        onclick: () => {
+          if (listeningThis) { cancelListening(); return; }
+          startListening(action.id, i);
+        },
+      }, listeningThis ? "按键…" : shortcutKeyLabel(k)));
+      if (!listeningThis) {
+        const del = el("button", {
+          class: "keycap-del sl", type: "button",
+          "aria-label": "删除按键 " + shortcutKeyLabel(k), title: "删除此按键",
+          onclick: (ev) => { ev.stopPropagation(); removeKey(action.id, i); },
+        });
+        del.innerHTML = ICONS.close;
+        caps.append(del);
+      }
+    });
+    if (listeningHere && listening.index >= keys.length) {
+      caps.append(el("button", { class: "keycap is-listening sl", type: "button", onclick: cancelListening }, "按键…"));
+    }
+    if (listeningHere) {
+      caps.append(el("button", { class: "keycap-cancel sl", type: "button", onclick: cancelListening }, "取消"));
+    } else {
+      const add = el("button", { class: "keycap-add sl", type: "button", "aria-label": "添加按键", title: "添加按键", onclick: () => startListening(action.id, keys.length) });
+      add.innerHTML = ICONS.add;
+      caps.append(add);
+    }
+    return el("div", { class: "shortcut-row" },
+      el("div", { class: "shortcut-info" },
+        el("div", { class: "shortcut-label" }, action.label),
+        el("div", { class: "shortcut-desc" }, action.desc)),
+      caps);
+  }
+  function render() {
+    page.innerHTML = "";
+    const banner = settingsOfflineBanner(() => retrySettings(() => render()));
+    if (banner) page.append(banner);
+    page.append(settingsIntro("播放器快捷键仅在播放页生效；点击键位后按下新按键即可重绑，每个操作可绑定多个按键。不支持组合键。"));
+    for (const group of SHORTCUT_GROUPS) {
+      page.append(section({ title: group.title, rows: group.actions.map((a) => splitRow(buildShortcutRow(a))) }));
+    }
+    page.append(section({
+      title: "恢复默认",
+      rows: [splitRow(tile({ icon: "refresh", title: "恢复默认按键映射", desc: "恢复所有操作的上游默认键位", chevron: true, onclick: confirmResetShortcuts }))],
+    }));
+    page.append(settingsFootNote("快捷键在播放页生效；输入框聚焦或弹层打开时不会触发。Escape 在面板打开时优先关闭面板、全屏时退出全屏；长按快进键使用长按倍速。"));
+  }
+  render();
+}
+
+// ---------- 外观设置 ----------
+async function renderSettingsTheme() {
+  const page = settingsScaffold("外观设置");
+  function render() {
+    page.innerHTML = "";
+    const banner = settingsOfflineBanner(() => retrySettings(() => render()));
+    if (banner) page.append(banner);
+    page.append(settingsIntro("深色模式、配色方案与字体。点选后立即保存并生效，配色由服务端生成配套的浅色 / 深色方案。"));
+    const s = settingsSnapshot();
+    const mode = THEME_MODES.includes(s.themeMode) ? s.themeMode : "system";
+    const colorVal = normalizeThemeColorValue(s.themeColor);
+    const oled = !!s.oledEnhance;
+    const sysFont = !!s.useSystemFont;
+
+    async function saveTheme(patch, msg) {
+      try {
+        await putServerSettings(patch);
+        await loadTheme();
+        render();
+        if (msg) toast(msg);
+      } catch (e) {
+        toast("保存失败：" + e.message);
+        render();
+      }
+    }
+    // 深色模式
+    const modeOptions = [
+      { value: "system", label: "跟随系统", desc: "跟随设备外观自动切换", icon: "brightness_auto" },
+      { value: "light", label: "浅色", desc: "始终使用浅色外观", icon: "light_mode" },
+      { value: "dark", label: "深色", desc: "始终使用深色外观", icon: "dark_mode" },
+    ];
+    page.append(section({
+      title: "深色模式",
+      rows: modeOptions.map((m) => splitRow(tile({
+        icon: m.icon, title: m.label, desc: m.desc,
+        trailing: mode === m.value ? iconSvg("check_circle") : null,
+        attrs: { "data-setting": "themeMode", "data-value": m.value },
+        onclick: () => { if (mode !== m.value) saveTheme({ themeMode: m.value }, "深色模式已切换为「" + m.label + "」"); },
+      }))),
+    }));
+    // 配色方案
+    const swatches = el("div", { class: "theme-swatches" });
+    for (const p of THEME_COLOR_PRESETS) {
+      const sel = colorVal === p.value;
+      const sw = el("button", {
+        class: "theme-swatch sl" + (sel ? " is-selected" : "") + (isLightHex(p.color) ? " is-light" : ""),
+        type: "button", "aria-label": "配色：" + p.label, "aria-pressed": String(sel),
+        "data-setting": "themeColor", "data-value": p.value,
+      });
+      const dot = el("span", { class: "swatch-dot", style: "background:" + p.color });
+      if (sel) dot.innerHTML = ICONS.done;
+      sw.append(dot, el("span", { class: "swatch-label" }, p.label));
+      sw.addEventListener("click", () => { if (!sel) saveTheme({ themeColor: p.value }, "配色已切换为「" + p.label + "」"); });
+      swatches.append(sw);
+    }
+    const customNote = colorVal === "custom"
+      ? el("div", { class: "theme-custom-note" }, "当前使用自定义配色（" + (s.themeColor || "") + "）；选择下方色块可切换为预设配色。")
+      : null;
+    page.append(section({
+      title: "配色方案",
+      desc: "选择主题种子色，服务端据此生成整套浅色 / 深色配色",
+      body: el("div", { class: "theme-swatches-wrap" }, swatches, customNote),
+    }));
+    // 字体与显示
+    page.append(section({
+      title: "字体与显示",
+      rows: [
+        splitRow(switchTile({ icon: "dark_mode", title: "OLED 优化", desc: "深色模式下使用纯黑背景，适合 OLED 屏幕", checked: oled, attrs: { "data-setting": "oledEnhance" }, onChange: (v) => saveTheme({ oledEnhance: v }, v ? "已开启 OLED 优化" : "已关闭 OLED 优化") })),
+        splitRow(switchTile({ icon: "font_download", title: "使用系统字体", desc: "关闭后使用内置 MiSans 字体；开启后使用设备系统字体", checked: sysFont, attrs: { "data-setting": "useSystemFont" }, onChange: (v) => saveTheme({ useSystemFont: v }, v ? "已切换为系统字体" : "已切换为 MiSans 字体") })),
+      ],
+    }));
+    page.append(settingsFootNote("动态配色、系统标题栏、屏幕帧率等桌面端能力不适用于 Web 版。"));
+  }
+  render();
+  refreshServerSettingsOnEnter(render);
+}
+
+// ---------- 界面设置 ----------
+async function renderSettingsInterface() {
+  const page = settingsScaffold("界面设置");
+  function render() {
+    page.innerHTML = "";
+    const banner = settingsOfflineBanner(() => retrySettings(() => render()));
+    if (banner) page.append(banner);
+    page.append(settingsIntro("启动页、追番默认布局与评分显示。点选后立即保存并生效。"));
+    const s = settingsSnapshot();
+    const startup = startupTab();
+    const layout = defaultCollectLayoutSetting();
+    const showRating = s.showRating !== false;
+    async function save(patch, msg) {
+      try { await putServerSettings(patch); render(); if (msg) toast(msg); }
+      catch (e) { toast("保存失败：" + e.message); render(); }
+    }
+    const startupOptions = [
+      { value: "popular", label: "推荐", desc: "打开应用时显示热门番组", icon: "home" },
+      { value: "timeline", label: "时间表", desc: "打开应用时显示当季放送时间表", icon: "timeline" },
+      { value: "collect", label: "追番", desc: "打开应用时显示收藏的番剧", icon: "favorite" },
+      { value: "my", label: "我的", desc: "打开应用时显示个人中心", icon: "settings" },
+    ];
+    page.append(section({
+      title: "启动",
+      desc: "进入首页且未指定标签页时默认显示的页面",
+      rows: startupOptions.map((o) => splitRow(tile({
+        icon: o.icon, title: o.label, desc: o.desc,
+        trailing: startup === o.value ? iconSvg("check_circle") : null,
+        attrs: { "data-setting": "defaultStartupPage", "data-value": o.value },
+        onclick: () => { if (startup !== o.value) save({ defaultStartupPage: o.value }, "默认启动页已设为「" + o.label + "」"); },
+      }))),
+    }));
+    const layoutOptions = [
+      { value: "list", label: "列表", desc: "每行显示一部番剧与状态", icon: "view_list" },
+      { value: "grid", label: "卡片", desc: "以海报网格展示收藏", icon: "grid_view" },
+    ];
+    page.append(section({
+      title: "追番默认布局",
+      desc: "进入追番页时使用的初始布局；页内切换仅对本次会话生效",
+      rows: layoutOptions.map((o) => splitRow(tile({
+        icon: o.icon, title: o.label, desc: o.desc,
+        trailing: layout === o.value ? iconSvg("check_circle") : null,
+        attrs: { "data-setting": "defaultCollectLayout", "data-value": o.value },
+        onclick: () => { if (layout !== o.value) save({ defaultCollectLayout: o.value }, "追番默认布局已设为「" + o.label + "」"); },
+      }))),
+    }));
+    page.append(section({
+      title: "展示信息",
+      rows: [
+        splitRow(switchTile({ icon: "star", title: "显示评分", desc: "关闭后首页、时间表、搜索、追番与详情页不显示评分", checked: showRating, attrs: { "data-setting": "showRating" }, onChange: (v) => save({ showRating: v }, v ? "已显示评分" : "已隐藏评分") })),
+      ],
+    }));
+    page.append(settingsFootNote("桌面端的窗口行为、侧边栏与导航栏样式等设置不适用于 Web 版。"));
+  }
+  render();
+  refreshServerSettingsOnEnter(render);
+}
+
+// ---------- 同步设置 ----------
+async function renderSettingsSync() {
+  const page = settingsScaffold("同步设置");
+  function render() {
+    page.innerHTML = "";
+    const banner = settingsOfflineBanner(() => retrySettings(() => render()));
+    if (banner) page.append(banner);
+    page.append(settingsIntro("Web 端将追番状态推送到 Bangumi 账号；拉取由桌面版同步完成；WebDAV 同步不适用。"));
+    const s = settingsSnapshot();
+    const enabled = !!s.bangumiSyncEnable;
+    const configured = !!s.bangumiTokenConfigured;
+    page.append(section({
+      title: "Bangumi 账号同步",
+      rows: [
+        splitRow(switchTile({ icon: "sync", title: "启用 Bangumi 同步", desc: "收藏状态变更时同步到 Bangumi 账号", checked: enabled, attrs: { "data-setting": "bangumiSyncEnable" }, onChange: async (v) => {
+          try { await putServerSettings({ bangumiSyncEnable: v }); toast(v ? "已开启 Bangumi 同步" : "已关闭 Bangumi 同步"); render(); }
+          catch (e) { toast("保存失败：" + e.message); render(); }
+        } })),
+      ],
+    }));
+    const input = el("input", { class: "text-field", type: "password", autocomplete: "new-password", spellcheck: "false", placeholder: configured ? "已配置（留空则不修改）" : "输入 Bangumi Access Token" });
+    const hint = el("div", { class: "field-hint" }, "");
+    hint.style.color = "var(--on-surface-variant)";
+    hint.textContent = configured ? "Token 已配置，输入新 Token 并保存可替换。" : "Token 只保存在服务器，不会回显。";
+    const saveBtn = button("保存 Token", { variant: "filled", icon: "done", small: true });
+    const clearBtn = button("清除 Token", { variant: "text", icon: "delete_outline", small: true, cls: "is-danger" });
+    clearBtn.disabled = !configured;
+    saveBtn.addEventListener("click", async () => {
+      const token = input.value.trim();
+      if (!token) {
+        hint.style.color = "var(--error)";
+        hint.textContent = "请输入 Access Token";
+        try { input.focus(); } catch (_) {}
+        return;
+      }
+      saveBtn.disabled = true;
+      try {
+        await putServerSettings({ bangumiAccessToken: token });
+        toast("Access Token 已保存");
+        render();
+      } catch (e) {
+        saveBtn.disabled = false;
+        hint.style.color = "var(--error)";
+        hint.textContent = "保存失败：" + e.message;
+      }
+    });
+    clearBtn.addEventListener("click", () => {
+      confirmSheet({
+        title: "清除 Access Token？",
+        desc: "清除后 Web 端将无法向 Bangumi 账号同步追番状态。",
+        confirmLabel: "清除", icon: "delete_outline", danger: true,
+        onConfirm: async () => {
+          try { await putServerSettings({ bangumiAccessToken: "" }); toast("Access Token 已清除"); render(); }
+          catch (e) { toast("清除失败：" + e.message); }
+        },
+      });
+    });
+    input.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); saveBtn.click(); } });
+    page.append(section({
+      title: "Access Token",
+      desc: "用于访问 Bangumi API 的个人令牌。Token 只保存在服务器，接口不会返回明文；已配置时留空表示保持不变。",
+      body: el("div", { class: "token-card" },
+        el("div", { class: "token-status" + (configured ? " is-ok" : "") },
+          iconSvg(configured ? "check_circle" : "info_outline"),
+          el("span", {}, configured ? "已配置 Access Token" : "尚未配置 Access Token")),
+        input, hint,
+        el("div", { class: "token-actions" }, clearBtn, saveBtn)),
+    }));
+    page.append(section({
+      title: "说明",
+      body: el("div", { class: "info-list" },
+        el("div", { class: "info-item" }, iconSvg("sync"), el("span", {}, "Web 端负责将追番状态推送到 Bangumi 账号；从 Bangumi 拉取收藏由桌面版同步完成。")),
+        el("div", { class: "info-item" }, iconSvg("cloud_off"), el("span", {}, "WebDAV 同步与多设备同步不适用于 Web 版。")),
+        el("div", { class: "info-item" }, iconSvg("lock"), el("span", {}, "Access Token 保存在服务器设置中，不会通过接口返回。"))),
+    }));
+  }
+  render();
+  refreshServerSettingsOnEnter(render);
+}
+
+// ---------- 网络设置 ----------
+function openProxyUrlSheet(current, onSaved) {
+  openSheet({ title: "代理地址", desc: "格式：http://host:port 或 host:port；留空表示不使用代理。", compact: true }, (body, close) => {
+    const input = el("input", { class: "text-field", type: "url", placeholder: "http://127.0.0.1:7890", autocomplete: "off", spellcheck: "false" });
+    input.value = current || "";
+    const hint = el("div", { class: "field-hint" }, "");
+    hint.style.color = "var(--on-surface-variant)";
+    hint.textContent = "仅支持 HTTP 代理，仅作用于服务端请求（视频源检索、Bangumi 数据等）。";
+    const save = button("保存", { variant: "filled", icon: "done" });
+    save.addEventListener("click", async () => {
+      const value = input.value.trim();
+      if (value && !isValidProxyUrl(value)) {
+        hint.style.color = "var(--error)";
+        hint.textContent = "格式不正确：请填写 http://host:port 或 host:port";
+        return;
+      }
+      save.disabled = true;
+      try {
+        await putServerSettings({ proxyUrl: value });
+        close();
+        toast(value ? "代理地址已保存" : "已清空代理地址");
+        if (onSaved) onSaved(value);
+      } catch (e) {
+        save.disabled = false;
+        hint.style.color = "var(--error)";
+        hint.textContent = "保存失败：" + e.message;
+      }
+    });
+    input.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); save.click(); } });
+    body.append(input, hint, el("div", { class: "sheet-actions", style: "border:none;padding:16px 0 0" },
+      button("取消", { variant: "text", onclick: close }), save));
+    setTimeout(() => { try { input.focus(); } catch (_) {} }, 30);
+  });
+}
+async function renderSettingsNetwork() {
+  const page = settingsScaffold("网络设置");
+  function render() {
+    page.innerHTML = "";
+    const banner = settingsOfflineBanner(() => retrySettings(() => render()));
+    if (banner) page.append(banner);
+    page.append(settingsIntro("访问加速、规则仓库镜像与 HTTP 代理。图片镜像仅保存在当前浏览器。"));
+    const s = settingsSnapshot();
+    const mirror = s.rulesMirror || (s.enableGitProxy ? "gitcode" : "direct");
+    const repo = s.ruleRepositoryUrl || "";
+    const proxyUrl = s.proxyUrl || "";
+    async function save(patch, msg) {
+      try { await putServerSettings(patch); render(); if (msg) toast(msg); }
+      catch (e) { toast("保存失败：" + e.message); render(); }
+    }
+    page.append(section({
+      title: "访问加速",
+      rows: [
+        splitRow(switchTile({ icon: "open_in_browser", title: "Bangumi 镜像", desc: "通过镜像服务器获取番剧数据（跟随桌面版，改动后独立生效）", checked: !!s.enableBangumiProxy, attrs: { "data-setting": "enableBangumiProxy" }, onChange: (v) => save({ enableBangumiProxy: v }, v ? "已开启 Bangumi 镜像" : "已关闭 Bangumi 镜像") })),
+        splitRow(tile({ icon: "extension", title: "规则仓库镜像", desc: "当前：" + ruleMirrorLabel(mirror), chevron: true, attrs: { "data-setting": "rulesMirror" }, onclick: () => openRuleMirrorPicker(mirror, async (key) => {
+          try { await putServerSettings({ rulesMirror: key }); toast("规则仓库镜像已切换为 " + ruleMirrorLabel(key)); render(); }
+          catch (e) { toast("设置失败：" + e.message); }
+        }) })),
+        splitRow(tile({ icon: "link", title: "规则仓库地址", desc: repo || "官方规则仓库（默认）", chevron: true, attrs: { "data-setting": "ruleRepositoryUrl" }, onclick: () => openRuleRepositorySheet(repo, () => render()) })),
+        splitRow(switchTile({ icon: "label", title: "图片镜像", desc: "封面与头像经 wsrv.nl 转发，绕过 lain.bgm.tv 的 DNS 污染（仅本浏览器）", checked: APP_SETTINGS.imageMirror, attrs: { "data-setting": "webImageMirror" }, onChange: (v) => { setImageMirror(v); toast(v ? "新加载的图片将走镜像" : "新加载的图片将直连 bgm.tv"); } })),
+      ],
+    }));
+    page.append(section({
+      title: "HTTP 代理",
+      desc: "代理地址支持 http://host:port 或 host:port；仅作用于服务端请求",
+      rows: [
+        splitRow(switchTile({ icon: "tune", title: "HTTP 代理", desc: "视频源检索经本机代理访问（直连资源站不稳定时开启）", checked: !!s.proxyEnable, attrs: { "data-setting": "proxyEnable" }, onChange: (v) => save({ proxyEnable: v }, v ? "已开启 HTTP 代理" : "已关闭 HTTP 代理") })),
+        splitRow(tile({ icon: "link", title: "代理地址", desc: proxyUrl || "未配置", chevron: true, attrs: { "data-setting": "proxyUrl" }, onclick: () => openProxyUrlSheet(proxyUrl, () => render()) })),
+      ],
+    }));
+    page.append(settingsFootNote("修改镜像、代理与规则仓库后，后续请求立即使用新配置；图片镜像仅影响当前浏览器新加载的图片。"));
+  }
+  render();
+  refreshServerSettingsOnEnter(render);
+}
+
+// ---------- 存储与日志 ----------
+async function renderSettingsStorage() {
+  const page = settingsScaffold("存储与日志");
+  let logs = null;
+  let logsError = "";
+  let logsLoading = false;
+  const logsBody = el("div", { class: "logs-body" });
+  const logCount = el("span", { class: "logs-count" });
+  const refreshBtn = iconBtn("refresh", { label: "刷新日志", cls: "is-tonal", onclick: () => loadLogs(true) });
+  const copyBtn = iconBtn("content_copy", { label: "复制日志", cls: "is-tonal", onclick: copyLogs });
+  const clearLogBtn = iconBtn("delete_sweep", { label: "清空日志", cls: "is-tonal", onclick: confirmClearLogs });
+  copyBtn.disabled = true;
+  clearLogBtn.disabled = true;
+
+  function renderLogs() {
+    logsBody.innerHTML = "";
+    logCount.textContent = logs ? "最近 " + logs.length + " 条" : "";
+    copyBtn.disabled = !logs || !logs.length;
+    clearLogBtn.disabled = !logs || !logs.length;
+    if (logsLoading && !logs) { logsBody.append(loadingNode("正在加载日志", "medium")); return; }
+    if (logsError && !logs) {
+      logsBody.append(errorState({ title: "日志加载失败", message: logsError, compact: true, onRetry: () => loadLogs(true) }));
+      return;
+    }
+    if (!logs || !logs.length) {
+      logsBody.append(emptyState({ icon: "description", title: "暂无日志", message: "服务器运行日志会显示在这里，最多保留最近 200 条。", compact: true }));
+      return;
+    }
+    const list = el("div", { class: "log-list" });
+    for (const raw of logs) {
+      const text = String(raw == null ? "" : raw);
+      const cls = /\bERROR\b/.test(text) ? " is-error" : /\bWARN\b/.test(text) ? " is-warn" : "";
+      list.append(el("div", { class: "log-line" + cls }, text));
+    }
+    logsBody.append(list);
+  }
+  async function loadLogs(manual) {
+    logsLoading = true;
+    logsError = "";
+    if (manual) refreshBtn.disabled = true;
+    renderLogs();
+    try {
+      const data = await fetchJson("/api/logs");
+      logs = Array.isArray(data.items) ? data.items.map((x) => String(x == null ? "" : x)) : [];
+    } catch (e) {
+      logsError = e.message;
+      if (manual) toast("日志加载失败：" + e.message);
+    }
+    logsLoading = false;
+    refreshBtn.disabled = false;
+    renderLogs();
+  }
+  async function copyLogs() {
+    if (!logs || !logs.length) return;
+    const ok = await copyTextToClipboard(logs.join("\n"));
+    toast(ok ? "日志已复制到剪贴板" : "复制失败，请手动选择复制");
+  }
+  function confirmClearLogs() {
+    if (!logs || !logs.length) { toast("暂无日志可清空"); return; }
+    confirmSheet({
+      title: "清空服务器日志？",
+      desc: "将清空服务器内存日志与日志文件；清空后新的请求日志会继续记录。此操作不可撤销。",
+      confirmLabel: "清空", icon: "delete_sweep", danger: true,
+      onConfirm: async () => {
+        try {
+          const res = await fetch("/api/logs", { method: "DELETE" });
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          logs = [];
+          logsError = "";
+          renderLogs();
+          toast("日志已清空");
+        } catch (e) { toast("清空失败：" + e.message); }
+      },
+    });
+  }
+  function confirmClearLocalCache() {
+    confirmSheet({
+      title: "清除本地缓存？",
+      desc: "将清除当前浏览器保存的偏好、搜索历史与弹幕检索历史；服务端设置、收藏与观看记录不受影响，图片缓存由浏览器管理。",
+      confirmLabel: "清除", icon: "delete_sweep", danger: true,
+      body: el("div", { class: "cache-key-list" }, ...CLEARABLE_LOCAL_KEYS.map((item) => el("div", { class: "cache-key-row" },
+        el("code", {}, item.key), el("span", {}, item.label)))),
+      onConfirm: () => {
+        clearLocalCache();
+        toast("已清除本地缓存");
+      },
+    });
+  }
+
+  page.append(settingsIntro("管理当前浏览器保存的本地偏好与服务端运行日志。"));
+  page.append(section({
+    title: "本地缓存",
+    desc: "清除后不会影响服务端设置、收藏与观看记录；图片缓存由浏览器管理。",
+    body: el("div", { class: "cache-card" },
+      el("div", { class: "cache-desc" }, "将清除以下本地键保存的偏好与历史；deviceId 与服务端设置缓存保留，以免丢失观看记录与离线兜底。"),
+      el("div", { class: "cache-keys" }, ...CLEARABLE_LOCAL_KEYS.map((item) => el("span", { class: "cache-key" }, item.key))),
+      el("div", { class: "cache-actions" }, button("清除本地缓存", { variant: "filled", icon: "delete_sweep", cls: "btn-danger", onclick: confirmClearLocalCache }))),
+  }));
+  const logCard = el("div", { class: "log-card" },
+    el("div", { class: "log-head" },
+      el("div", { class: "log-title" }, iconSvg("description"), el("span", {}, "服务器日志"), logCount),
+      el("div", { class: "log-actions" }, copyBtn, refreshBtn, clearLogBtn)),
+    logsBody);
+  page.append(section({
+    title: "错误日志",
+    desc: "展示服务器最近 200 条内存日志，可用于排查播放、规则与网络问题。",
+    body: logCard,
+    foot: "日志最多保留 200 条；清空后新的请求日志会继续记录。",
+  }));
+  page.append(settingsFootNote("图片缓存与浏览器 HTTP 缓存由浏览器自行管理，不在本页清理范围内。"));
+  renderLogs();
+  loadLogs(false);
+}
+
+// ---------- 关于 ----------
+async function renderSettingsAbout() {
+  const page = settingsScaffold("关于");
+  let info = null;
+  let aboutFailed = false;
+  const content = el("div", {});
+  page.append(content);
+  const DEFAULT_REPO = "https://github.com/kaecho/KazumiWeb";
+  function render() {
+    content.innerHTML = "";
+    const version = info && info.version ? String(info.version) : "";
+    const repo = (info && info.repository) || DEFAULT_REPO;
+    const repoLink = el("a", { class: "about-link", href: repo, target: "_blank", rel: "noreferrer" }, repo);
+    content.append(
+      el("div", { class: "about-hero" },
+        el("img", { class: "about-logo", src: "/assets/icon-192.png", alt: "KazumiWeb", loading: "lazy" }),
+        el("div", { class: "about-hero-text" },
+          el("div", { class: "about-name" }, "KazumiWeb"),
+          el("div", { class: "about-version" }, version ? "版本 " + version : (aboutFailed ? "版本未知" : "版本获取中…")),
+          el("div", { class: "about-tagline" }, "Kazumi 的局域网 Web 服务，与桌面版共享规则生态"),
+          repoLink)),
+      section({ title: "项目", rows: [
+        splitRow(tile({ icon: "code", title: "项目地址", desc: repo, trailing: iconSvg("open_in_new"), attrs: { "data-about": "repository" }, onclick: () => window.open(repo, "_blank", "noopener") })),
+        splitRow(tile({ icon: "bug_report", title: "问题反馈", desc: "报告问题或提出建议", trailing: iconSvg("open_in_new"), onclick: () => window.open("https://github.com/kaecho/KazumiWeb/issues", "_blank", "noopener") })),
+        splitRow(tile({ icon: "link", title: "上游项目", desc: "Predidit/Kazumi · 0Chencc/KazumiWeb", trailing: iconSvg("open_in_new"), onclick: () => window.open("https://github.com/Predidit/Kazumi", "_blank", "noopener") })),
+      ] }),
+      section({ title: "规则更新", rows: [
+        splitRow(tile({ icon: "extension", title: "规则管理", desc: "Web 版无应用内更新；规则与规则仓库请在规则管理中更新", chevron: true, onclick: () => go("/my/rules", { tab: "shop" }) })),
+      ] }),
+      section({ title: "开源许可", body: el("div", { class: "license-card" },
+        el("div", { class: "license-title" }, "GPL-3.0 License"),
+        el("div", { class: "license-desc" }, "本项目基于 Predidit/Kazumi 与 0Chencc/KazumiWeb 修改，遵循 GNU General Public License v3.0 开源；你可以自由使用、修改与分发，但需保留相同许可与版权声明。"),
+        el("a", { class: "about-link", href: "https://www.gnu.org/licenses/gpl-3.0.html", target: "_blank", rel: "noreferrer" }, "查看 GPL-3.0 许可证全文")) }),
+      settingsFootNote("KazumiWeb 是社区维护的 Web 版分支，与上游 Kazumi 桌面版共享规则生态；问题反馈请前往 fork 仓库。"));
+  }
+  render();
+  try { info = await fetchJson("/api/about"); } catch (_) { aboutFailed = true; }
+  render();
+}
+
 // ====== Dispatch ======
 function dispatch() {
   // 路由切换时收掉挂在 body 上的 sheet / menu（浏览器后退不会经过它们的 close）。
@@ -3499,25 +5188,70 @@ function dispatch() {
     if (typeof n.__close === "function") n.__close(); else n.remove();
   });
   document.querySelectorAll(".toast").forEach((n) => n.remove());
+  runPageCleanups();
   // 离开播放页时释放播放器资源（player.js）：键盘/手势监听、hls.js、弹幕、进度上报
   if (typeof disposePlayerSession === "function") disposePlayerSession();
   document.documentElement.classList.remove("player-mode");
-  const { path, params } = parseRoute();
-  if (path === "/home" || path === "/") return renderHome(params);
+
+  let raw = location.hash;
+  let parsed = parseRouteFromHash(raw || "#/home");
+  if (!raw || raw === "#" || raw === "#/" || parsed.path === "/") {
+    // 空 hash / #/ 规范化为启动页，并重置栈（不把 #/ 压栈）
+    const target = startupHash();
+    if (location.hash !== target) {
+      try { history.replaceState(history.state, "", target); } catch (_) {}
+    }
+    navStack = [target];
+    navIndex = 0;
+    saveNavState();
+    parsed = parseRouteFromHash(target);
+  } else {
+    syncNavStack(raw);
+  }
+  const { path, params } = parsed;
+  if (path === "/home") return renderHome(params);
   if (path === "/search") return renderSearch(params);
   if (path === "/my/history") return renderMyHistory();
   if (path === "/my/rules") return renderMyRules(params && params.tab);
   if (path === "/bangumi") return renderBangumiDetail(params);
   if (path === "/episodes") return renderEpisodes(params);
   if (path === "/play") { if (typeof renderPlayer === "function") return renderPlayer(params); return; }
-  go("/home");
+  if (path === "/settings") return renderSettingsHub();
+  if (path === "/settings/player") return renderSettingsPlayer();
+  if (path === "/settings/danmaku") return renderSettingsDanmaku();
+  if (path === "/settings/keyboard") return renderSettingsKeyboard();
+  if (path === "/settings/theme") return renderSettingsTheme();
+  if (path === "/settings/interface") return renderSettingsInterface();
+  if (path === "/settings/sync") return renderSettingsSync();
+  if (path === "/settings/network") return renderSettingsNetwork();
+  if (path === "/settings/storage") return renderSettingsStorage();
+  if (path === "/settings/about") return renderSettingsAbout();
+  // 未知路由：替换当前栈顶为启动页并渲染，避免 [旧路由, 首页] 造成返回循环
+  const fallback = startupHash();
+  try { history.replaceState(history.state, "", fallback); } catch (_) {}
+  navStack = [fallback];
+  navIndex = 0;
+  saveNavState();
+  return renderHome(parseRouteFromHash(fallback).params);
 }
 
 window.addEventListener("hashchange", dispatch);
 
-// 启动顺序：先拉主题与设置（视觉不闪、镜像开关就位），等 DOMContentLoaded
-// （player.js 是 app.js 之后的第二个 script，必须等它执行完）再 dispatch。
-const _bootTheme = loadTheme();
-const _boot = () => _bootTheme.then(dispatch, dispatch);
+// 启动顺序：并行拉主题与服务端设置（视觉不闪、启动页/评分/镜像就位），
+// 迁移旧本地偏好后，等 DOMContentLoaded（player.js 是 app.js 之后的第二个 script，
+// 必须等它执行完）再规范化初始 hash、初始化导航栈并 dispatch。
+const _bootReady = Promise.all([loadTheme(), loadSettings()]).then(() => migrateLegacyClientPrefs());
+function bootRoute() {
+  const raw = location.hash;
+  const parsed = parseRouteFromHash(raw || "#/home");
+  const bareHome = !raw || raw === "#" || raw === "#/" || parsed.path === "/" || (parsed.path === "/home" && !parsed.params.tab);
+  const target = bareHome ? startupHash() : raw;
+  if (location.hash !== target) {
+    try { history.replaceState(history.state, "", target); } catch (_) { location.hash = target; }
+  }
+  initNavStack(target);
+  return dispatch();
+}
+const _boot = () => _bootReady.then(bootRoute, bootRoute);
 if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", _boot, { once: true });
 else _boot();

@@ -77,7 +77,7 @@ class AppState extends ChangeNotifier {
 
   /// 检测到的新版本 tag（如 'v0.3.0'），null 表示已是最新或未知。
   String? updateAvailable;
-  String updateUrl = 'https://github.com/0Chencc/KazumiWeb/releases';
+  String updateUrl = 'https://github.com/kaecho/KazumiWeb/releases';
 
   Future<void> bootstrap() async {
     try {
@@ -167,9 +167,14 @@ class AppState extends ChangeNotifier {
   Future<void> _checkUpdate() async {
     try {
       final response = await DioFactory.rulesRepoDio.get<Map<String, dynamic>>(
-        'https://api.github.com/repos/0Chencc/KazumiWeb/releases/latest',
-        options: Options(responseType: ResponseType.json),
+        'https://api.github.com/repos/kaecho/KazumiWeb/releases/latest',
+        options: Options(
+          responseType: ResponseType.json,
+          // fork 可能尚未发布 GitHub Release（404）；静默跳过，避免启动日志打异常栈。
+          validateStatus: (status) => status != null && status < 500,
+        ),
       );
+      if (response.statusCode != 200) return;
       final tag = response.data?['tag_name'] as String?;
       final htmlUrl = response.data?['html_url'] as String?;
       if (tag == null) return;

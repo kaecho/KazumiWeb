@@ -32,6 +32,19 @@ class SettingsKeys {
   static const danmakuChConvert = SettingKey<int>('danmakuChConvert', 0);
   static const forceAdBlocker = SettingKey<bool>('forceAdBlocker', false);
 
+  // 外观 / 界面设置（与上游同名同默认值，供 Web 设置中心读写与桌面版跟随）
+  static const themeMode = SettingKey<String>('themeMode', 'system');
+  static const themeColor = SettingKey<String>('themeColor', 'default');
+  static const oledEnhance = SettingKey<bool>('oledEnhance', false);
+  static const useSystemFont = SettingKey<bool>('useSystemFont', false);
+  static const showRating = SettingKey<bool>('showRating', true);
+  // 默认值与上游一致（桌面版存 `/tab/popular/` 等路径）；Web 端
+  // GET /api/settings 时归一化为 popular / list 等 Web 值（见 web_settings.dart）。
+  static const defaultStartupPage =
+      SettingKey<String>('defaultStartupPage', '/tab/popular/');
+  static const defaultCollectLayout =
+      SettingKey<String>('defaultCollectLayout', 'list');
+
   // companion 自己的设置
   static const serverPort = SettingKey<int>('serverPort', 8333);
   static const launchAtStartup = SettingKey<bool>('launchAtStartup', false);

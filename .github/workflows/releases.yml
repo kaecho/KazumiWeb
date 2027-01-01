@@ -14,7 +14,7 @@ permissions:
 
 env:
   FLUTTER_VERSION: 3.44.0
-  IMAGE: ghcr.io/0chencc/kazumiweb
+  IMAGE: ghcr.io/kaecho/kazumiweb
   # 凭证缺省时弹幕与镜像检索签名不可用，其余功能不受影响
   DART_DEFINES: >-
     --dart-define=DANDANAPI_APPID=${{ secrets.DANDANAPI_APPID }}

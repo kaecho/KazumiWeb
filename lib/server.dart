@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/material.dart' hide Router;
 import 'package:shelf/shelf.dart';
 import 'package:shelf/shelf_io.dart' as shelf_io;
 import 'package:shelf_router/shelf_router.dart';
@@ -13,7 +12,7 @@ import 'package:kazumi_web/core/captcha_flow.dart';
 import 'package:kazumi_web/core/library_store.dart';
 import 'package:kazumi_web/core/plugin_registry.dart';
 import 'package:kazumi_web/core/source_resolver.dart';
-import 'package:kazumi_web/core/theme_export.dart';
+import 'package:kazumi_web/core/web_settings.dart';
 import 'package:kazumi_web/logger.dart';
 import 'package:kazumi_web/modules/danmaku/danmaku_module.dart';
 import 'package:kazumi_web/modules/roads/road_module.dart';
@@ -27,6 +26,8 @@ import 'package:kazumi_web/request/core/network_exception.dart';
 import 'package:kazumi_web/proxy/video_proxy_handler.dart';
 import 'package:kazumi_web/request/apis/danmaku_api.dart';
 import 'package:kazumi_web/request/config/rules_repository_config.dart';
+import 'package:kazumi_web/services/logging/logger.dart' show clearLogs;
+import 'package:kazumi_web/services/network/proxy_utils.dart';
 import 'package:kazumi_web/services/network/rules_mirror.dart';
 import 'package:kazumi_web/services/plugin/rule_engine_models.dart';
 import 'package:kazumi_web/services/storage/storage.dart';
@@ -40,7 +41,7 @@ import 'package:kazumi_web/utils/http_headers.dart';
 /// 视频源解析、弹幕聚合全部在本进程完成；观看历史与收藏自持。
 /// 对浏览器暴露的 /api/* 契约与旧实现完全一致，Web UI 零改动。
 /// 应用版本（与 pubspec.yaml 保持一致，web 端"关于"页展示用）。
-const String appVersion = '0.3.8';
+const String appVersion = '0.3.9';
 
 class KazumiWebServer {
   KazumiWebServer({
@@ -99,7 +100,7 @@ class KazumiWebServer {
         '/api/about',
         (Request r) => _json({
               'version': appVersion,
-              'repository': 'https://github.com/0Chencc/KazumiWeb',
+              'repository': 'https://github.com/kaecho/KazumiWeb',
             }));
 
     // ====== 规则能力（本地规则引擎） ======
@@ -122,6 +123,8 @@ class KazumiWebServer {
     // ====== 设置 ======
     router.get('/api/settings', _handleGetSettings);
     router.put('/api/settings', _handlePutSettings);
+    router.get('/api/logs', _handleGetLogs);
+    router.delete('/api/logs', _handleDeleteLogs);
 
     // ====== 人机验证（视频源反爬） ======
     router.post('/api/captcha/start', _handleCaptchaStart);
@@ -485,29 +488,14 @@ class KazumiWebServer {
   }
 
   Response _handleTheme(Request request) {
-    const seed = Colors.green;
-    final light = buildScheme(
-      seed: seed,
-      brightness: Brightness.light,
-      oledEnhance: false,
-    );
-    final dark = buildScheme(
-      seed: seed,
-      brightness: Brightness.dark,
-      oledEnhance: false,
-    );
-    return _json({
-      'version': 2,
-      'themeMode': 'system',
-      'primaryColor': '#4CAF50',
-      'useDynamicColor': false,
-      'oledEnhance': false,
-      'schemes': {
-        'light': exportColorTokens(light),
-        'dark': exportColorTokens(dark),
-      },
-      'typography': exportTypographyTokens(),
-    });
+    // 主题跟随桌面版/用户覆盖：读取 GStorage 的 themeMode/themeColor/
+    // oledEnhance/useSystemFont，以 themeColor 为 seed 生成 light/dark。
+    return _json(buildWebThemePayload(
+      themeMode: GStorage.getSetting(SettingsKeys.themeMode),
+      themeColor: GStorage.getSetting(SettingsKeys.themeColor),
+      oledEnhance: GStorage.getSetting(SettingsKeys.oledEnhance),
+      useSystemFont: GStorage.getSetting(SettingsKeys.useSystemFont),
+    ));
   }
 
   // ====== 规则管理 ======
@@ -744,6 +732,7 @@ class KazumiWebServer {
   //
   // web 端可调的设置白名单。值默认跟随桌面版 Kazumi（若存在），
   // 用户在 web 端显式修改后停止跟随（见 GStorage.putSettingUser）。
+  // 外观 / 界面 / 弹幕等键的校验与归一化见 core/web_settings.dart。
   static const Map<String, SettingKey<bool>> _webBoolSettings = {
     'enableBangumiProxy': SettingsKeys.enableBangumiProxy,
     'enableGitProxy': SettingsKeys.enableGitProxy,
@@ -752,11 +741,10 @@ class KazumiWebServer {
     // 桌面版设置（proxyUrl）。
     'proxyEnable': SettingsKeys.proxyEnable,
     'forceAdBlocker': SettingsKeys.forceAdBlocker,
-  };
-
-  static const Map<String, SettingKey<String>> _webStringSettings = {
-    'rulesMirror': SettingsKeys.rulesMirror,
-    'ruleRepositoryUrl': SettingsKeys.ruleRepositoryUrl,
+    'oledEnhance': SettingsKeys.oledEnhance,
+    'useSystemFont': SettingsKeys.useSystemFont,
+    'showRating': SettingsKeys.showRating,
+    'bangumiSyncEnable': SettingsKeys.bangumiSyncEnable,
   };
 
   static const Set<String> _ruleMirrorValues = {
@@ -768,11 +756,34 @@ class KazumiWebServer {
   };
 
   Response _handleGetSettings(Request request) {
+    final danmakuChConvert = GStorage.getSetting(SettingsKeys.danmakuChConvert);
     return _json({
-      for (final entry in _webBoolSettings.entries)
-        entry.key: GStorage.getSetting(entry.value),
-      for (final entry in _webStringSettings.entries)
-        entry.key: GStorage.getSetting(entry.value),
+      'enableBangumiProxy':
+          GStorage.getSetting(SettingsKeys.enableBangumiProxy),
+      'enableGitProxy': GStorage.getSetting(SettingsKeys.enableGitProxy),
+      'proxyEnable': GStorage.getSetting(SettingsKeys.proxyEnable),
+      'forceAdBlocker': GStorage.getSetting(SettingsKeys.forceAdBlocker),
+      'rulesMirror': GStorage.getSetting(SettingsKeys.rulesMirror),
+      'ruleRepositoryUrl': GStorage.getSetting(SettingsKeys.ruleRepositoryUrl),
+      'proxyUrl': GStorage.getSetting(SettingsKeys.proxyUrl).trim(),
+      'danmakuChConvert': danmakuChConvertModes.contains(danmakuChConvert)
+          ? danmakuChConvert
+          : 0,
+      'themeMode':
+          normalizeThemeMode(GStorage.getSetting(SettingsKeys.themeMode)),
+      'themeColor':
+          normalizeThemeColor(GStorage.getSetting(SettingsKeys.themeColor)),
+      'oledEnhance': GStorage.getSetting(SettingsKeys.oledEnhance),
+      'useSystemFont': GStorage.getSetting(SettingsKeys.useSystemFont),
+      'showRating': GStorage.getSetting(SettingsKeys.showRating),
+      'defaultStartupPage': normalizeStartupPage(
+          GStorage.getSetting(SettingsKeys.defaultStartupPage)),
+      'defaultCollectLayout': normalizeCollectLayout(
+          GStorage.getSetting(SettingsKeys.defaultCollectLayout)),
+      'bangumiSyncEnable': GStorage.getSetting(SettingsKeys.bangumiSyncEnable),
+      // 派生只读：只暴露"是否已配置"，绝不返回 token 明文。
+      'bangumiTokenConfigured':
+          GStorage.getSetting(SettingsKeys.bangumiAccessToken).trim().isNotEmpty,
     });
   }
 
@@ -784,54 +795,149 @@ class KazumiWebServer {
       return _jsonError(400, 'invalid_body', 'body must be json');
     }
 
-    // 先校验字符串设置，避免部分写入后才发现非法值。
-    String? rulesMirrorValue;
+    // 先完整校验再写入，避免部分写入后才发现非法值。
+    // 所有写入统一走 putSettingUser（用户显式覆盖，停止跟随桌面版）。
+    final writes = <({SettingKey<Object?> key, Object? value})>[];
+
+    for (final entry in _webBoolSettings.entries) {
+      if (!json.containsKey(entry.key)) continue;
+      final value = json[entry.key];
+      if (value is! bool) {
+        return _jsonError(
+            400, 'invalid_params', '${entry.key} must be a boolean');
+      }
+      writes.add((key: entry.value, value: value));
+    }
+
     if (json.containsKey('rulesMirror')) {
       final value = json['rulesMirror'];
       if (value is! String || !_ruleMirrorValues.contains(value)) {
         return _jsonError(400, 'invalid_params', 'rulesMirror is invalid');
       }
-      rulesMirrorValue = value;
+      writes.add((key: SettingsKeys.rulesMirror, value: value));
+      // 兼容旧客户端/桌面跟随：布尔开关与具体镜像保持一致。
+      writes.add(
+          (key: SettingsKeys.enableGitProxy, value: value != 'direct'));
     }
-    String? repositoryValue;
+
     if (json.containsKey('ruleRepositoryUrl')) {
       final value = json['ruleRepositoryUrl'];
       if (value is! String) {
-        return _jsonError(400, 'invalid_params', 'ruleRepositoryUrl must be a string');
+        return _jsonError(
+            400, 'invalid_params', 'ruleRepositoryUrl must be a string');
       }
       try {
-        repositoryValue = RulesRepositoryConfig.normalizeForStorage(value);
+        writes.add((
+          key: SettingsKeys.ruleRepositoryUrl,
+          value: RulesRepositoryConfig.normalizeForStorage(value),
+        ));
       } on FormatException catch (e) {
         return _jsonError(400, 'invalid_rule_repository', e.message);
       }
     }
 
-    var changed = 0;
-    for (final entry in _webBoolSettings.entries) {
-      final value = json[entry.key];
-      if (value is bool) {
-        await GStorage.putSettingUser(entry.value, value);
-        changed++;
+    if (json.containsKey('proxyUrl')) {
+      final value = json['proxyUrl'];
+      if (value is! String) {
+        return _jsonError(400, 'invalid_params', 'proxyUrl must be a string');
       }
+      final trimmed = value.trim();
+      if (trimmed.isNotEmpty && !ProxyUtils.isValidProxyUrl(trimmed)) {
+        return _jsonError(400, 'invalid_params',
+            'proxyUrl must be http://host:port or host:port');
+      }
+      writes.add((key: SettingsKeys.proxyUrl, value: trimmed));
     }
-    if (rulesMirrorValue != null) {
-      await GStorage.putSettingUser(SettingsKeys.rulesMirror, rulesMirrorValue);
-      // 兼容旧客户端/桌面跟随：布尔开关与具体镜像保持一致。
-      await GStorage.putSettingUser(
-          SettingsKeys.enableGitProxy, rulesMirrorValue != 'direct');
-      changed++;
+
+    if (json.containsKey('danmakuChConvert')) {
+      final value = json['danmakuChConvert'];
+      final int? parsed = switch (value) {
+        int v => v,
+        num v when v.isFinite && v == v.truncateToDouble() => v.toInt(),
+        _ => null,
+      };
+      if (parsed == null || !danmakuChConvertModes.contains(parsed)) {
+        return _jsonError(
+            400, 'invalid_params', 'danmakuChConvert must be 0, 1 or 2');
+      }
+      writes.add((key: SettingsKeys.danmakuChConvert, value: parsed));
     }
-    if (repositoryValue != null) {
-      await GStorage.putSettingUser(
-          SettingsKeys.ruleRepositoryUrl, repositoryValue);
-      changed++;
+
+    if (json.containsKey('themeMode')) {
+      final value = json['themeMode'];
+      final normalized = value is String ? parseThemeMode(value) : null;
+      if (normalized == null) {
+        return _jsonError(
+            400, 'invalid_params', 'themeMode must be system, light or dark');
+      }
+      writes.add((key: SettingsKeys.themeMode, value: normalized));
     }
-    if (changed == 0) {
+
+    if (json.containsKey('themeColor')) {
+      final value = json['themeColor'];
+      final normalized = value is String ? parseThemeColor(value) : null;
+      if (normalized == null) {
+        return _jsonError(400, 'invalid_params',
+            'themeColor must be default or a hex color');
+      }
+      writes.add((key: SettingsKeys.themeColor, value: normalized));
+    }
+
+    if (json.containsKey('defaultStartupPage')) {
+      final value = json['defaultStartupPage'];
+      final normalized = value is String ? parseStartupPage(value) : null;
+      if (normalized == null) {
+        return _jsonError(
+            400, 'invalid_params', 'defaultStartupPage is invalid');
+      }
+      writes.add((key: SettingsKeys.defaultStartupPage, value: normalized));
+    }
+
+    if (json.containsKey('defaultCollectLayout')) {
+      final value = json['defaultCollectLayout'];
+      final normalized = value is String ? parseCollectLayout(value) : null;
+      if (normalized == null) {
+        return _jsonError(
+            400, 'invalid_params', 'defaultCollectLayout must be list or grid');
+      }
+      writes.add((key: SettingsKeys.defaultCollectLayout, value: normalized));
+    }
+
+    if (json.containsKey('bangumiAccessToken')) {
+      final value = json['bangumiAccessToken'];
+      if (value is! String) {
+        return _jsonError(
+            400, 'invalid_params', 'bangumiAccessToken must be a string');
+      }
+      // 非空写入、空串清除；不校验格式，响应绝不回显明文。
+      writes.add((key: SettingsKeys.bangumiAccessToken, value: value.trim()));
+    }
+
+    if (writes.isEmpty) {
       return _jsonError(400, 'invalid_params', 'no recognized settings');
+    }
+    for (final write in writes) {
+      await GStorage.putSettingUser(write.key, write.value);
     }
     // dio 单例的代理配置在创建时固化；设置变更后重建让其立即生效
     DioFactory.reset();
     return _handleGetSettings(request);
+  }
+
+  // ====== 日志（设置中心「存储与日志」） ======
+
+  Response _handleGetLogs(Request request) {
+    final items = List<String>.of(logLines.value);
+    return _json({'items': items, 'count': items.length});
+  }
+
+  Future<Response> _handleDeleteLogs(Request request) async {
+    clearLogBuffer();
+    final cleared = await clearLogs();
+    if (!cleared) {
+      logWarn('logs: failed to truncate log file');
+    }
+    return _json({'ok': true});
   }
 
   Response _handleGetCollect(Request request) {

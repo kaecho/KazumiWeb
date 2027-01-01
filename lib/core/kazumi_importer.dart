@@ -220,8 +220,12 @@ class KazumiImporter {
     return imported;
   }
 
-  /// 桌面版的网络相关设置：持续跟随（每次同步采用桌面版当前值），
-  /// 但用户在 web 端显式改过的键（override）不再跟随。
+  /// 桌面版的网络 / 外观 / 界面 / 弹幕设置：持续跟随（每次同步采用桌面版
+  /// 当前值），但用户在 web 端显式改过的键（override）不再跟随。
+  ///
+  /// `defaultStartupPage` / `defaultCollectLayout` 按桌面版原始值存储
+  /// （`/tab/popular/`、`cards` 等），`GET /api/settings` 会归一化为 Web
+  /// 值（见 `core/web_settings.dart`）。
   Future<int> _importSettings() async {
     final box = await Hive.openBox<dynamic>('setting');
     var imported = 0;
@@ -233,6 +237,15 @@ class KazumiImporter {
       // Bangumi 账号联动跟随桌面版：token 与开关（推送方向用）
       SettingsKeys.bangumiSyncEnable,
       SettingsKeys.bangumiAccessToken,
+      // 外观 / 界面 / 弹幕（Web 设置中心与桌面版保持一致）
+      SettingsKeys.themeMode,
+      SettingsKeys.themeColor,
+      SettingsKeys.oledEnhance,
+      SettingsKeys.useSystemFont,
+      SettingsKeys.showRating,
+      SettingsKeys.defaultStartupPage,
+      SettingsKeys.defaultCollectLayout,
+      SettingsKeys.danmakuChConvert,
     ]) {
       if (GStorage.isUserOverridden(key)) continue;
       final value = box.get(key.name);

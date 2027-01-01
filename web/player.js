@@ -27,8 +27,14 @@ const KP_DANMAKU_SETTING_SVG =
 const KP_ROAD_SVG =
   '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4v6.2c0 1.1.9 2 2 2h8c1.1 0 2 .9 2 2V20"/><path d="M3.5 6.5 6 4l2.5 2.5M15.5 17.5 18 20l2.5-2.5"/></svg>';
 
-const KP_FORWARD_80_SVG =
-  '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M12 5V2L8 6l4 4V7c3.31 0 6 2.69 6 6 0 2.97-2.17 5.43-5 5.91v2.02c3.95-.49 7-3.85 7-7.93 0-4.42-3.58-8-8-8z"/><text x="6.7" y="16.4" font-family="MiSans, Roboto, sans-serif" font-size="7.2" font-weight="700" fill="currentColor">80</text></svg>';
+// 顶栏快进按钮：数字随 skip 配置变化（1–3 位数分别适配字号/位置）
+function kpForwardIcon(seconds) {
+  const label = String(Math.round(kpNum(seconds, 80)));
+  let fontSize = 7.2, x = 6.7;
+  if (label.length >= 3) { fontSize = 5.6; x = 4.9; }
+  else if (label.length === 1) { fontSize = 8.2; x = 8.2; }
+  return '<svg viewBox="0 0 24 24"><path fill="currentColor" d="M12 5V2L8 6l4 4V7c3.31 0 6 2.69 6 6 0 2.97-2.17 5.43-5 5.91v2.02c3.95-.49 7-3.85 7-7.93 0-4.42-3.58-8-8-8z"/><text x="' + x + '" y="16.4" font-family="MiSans, Roboto, sans-serif" font-size="' + fontSize + '" font-weight="700" fill="currentColor">' + label + "</text></svg>";
+}
 
 Object.assign(ICONS, {
   pause: '<svg viewBox="0 0 24 24"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>',
@@ -117,6 +123,232 @@ async function kpCopyText(text) {
   }
 }
 
+// ====== 数值小工具 ======
+function kpNum(v, def) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : def;
+}
+
+// ====== 弹幕时间校准（与 app.js 共用契约，见 DANMAKU_SYNC_SPEC 2） ======
+// timeOffset：整数秒 -180..180；正值 = 延后，负值 = 提前；内部 nowTime = currentTime - timeOffset。
+// 旧 Web 版正值=提前，故旧数据（无 timeOffsetVersion 或 !== 2）迁移时取反一次，避免双重翻转。
+const KP_TIME_OFFSET_VERSION = 2;
+const KP_TIME_OFFSET_MIN = -180;
+const KP_TIME_OFFSET_MAX = 180;
+function kpMigrateTimeOffset(stored) {
+  const s = stored || {};
+  let raw = Number(s.timeOffset);
+  if (!Number.isFinite(raw)) raw = 0;
+  if (s.timeOffsetVersion !== 2) raw = -raw;
+  let v = Math.round(raw);
+  v = Math.max(KP_TIME_OFFSET_MIN, Math.min(KP_TIME_OFFSET_MAX, v));
+  return v === 0 ? 0 : v; // 避免 -0
+}
+function kpClampTimeOffset(v) {
+  let n = Number(v);
+  if (!Number.isFinite(n)) n = 0;
+  let out = Math.round(n);
+  out = Math.max(KP_TIME_OFFSET_MIN, Math.min(KP_TIME_OFFSET_MAX, out));
+  return out === 0 ? 0 : out;
+}
+// 0 → 与视频同步；>0 → 延后 mm:ss；<0 → 提前 mm:ss
+function kpFormatTimeOffset(v) {
+  const sec = kpClampTimeOffset(v);
+  if (sec === 0) return "与视频同步";
+  const abs = Math.abs(sec);
+  const mm = String(Math.floor(abs / 60)).padStart(2, "0");
+  const ss = String(abs % 60).padStart(2, "0");
+  return (sec > 0 ? "延后 " : "提前 ") + mm + ":" + ss;
+}
+
+// ====== 滚轮调音量（纯函数，便于单测） ======
+// 100 单位 = 1 步 = 5%；Firefox 鼠标一格 3 行 ×33 = 99，容差 1 视作一格。
+const KP_WHEEL_UNIT = 100;
+const KP_WHEEL_TOLERANCE = 1;
+const KP_WHEEL_MAX_STEPS = 3;
+const KP_WHEEL_RESET_MS = 220;
+const KP_WHEEL_STEP = 0.05;
+const KP_WHEEL_FINE_STEP = 0.02;
+
+function kpNormalizeWheelDelta(deltaY, deltaMode) {
+  const d = Number(deltaY) || 0;
+  if (deltaMode === 1) return d * 33;   // 行
+  if (deltaMode === 2) return d * 330;  // 页
+  return d;                             // 像素
+}
+
+// 把一次滚轮事件并入累积器：返回 { steps(已限幅 ±maxSteps), accum(余量), rawSteps }
+// 方向：滚轮向上（deltaY < 0）为正，音量增大。
+function kpWheelAccumulate(accum, deltaY, deltaMode, opts) {
+  opts = opts || {};
+  const maxSteps = opts.maxSteps == null ? KP_WHEEL_MAX_STEPS : opts.maxSteps;
+  const unit = -kpNormalizeWheelDelta(deltaY, deltaMode);
+  let acc = (Number(accum) || 0) + unit;
+  let raw = Math.trunc(acc / KP_WHEEL_UNIT);
+  if (raw === 0 && Math.abs(acc) >= KP_WHEEL_UNIT - KP_WHEEL_TOLERANCE) raw = acc < 0 ? -1 : 1;
+  if (!raw) return { steps: 0, accum: acc, rawSteps: 0 };
+  let rest = acc - raw * KP_WHEEL_UNIT;
+  if (Math.abs(rest) <= KP_WHEEL_TOLERANCE) rest = 0;
+  return { steps: kpClamp(raw, -maxSteps, maxSteps), accum: rest, rawSteps: raw };
+}
+
+// 按步数计算新音量（0–1，保留 3 位小数避免浮点误差）
+function kpWheelVolumeStep(effectiveVolume, steps, fine) {
+  const step = fine ? KP_WHEEL_FINE_STEP : KP_WHEEL_STEP;
+  return Math.round(kpClamp((Number(effectiveVolume) || 0) + steps * step, 0, 1) * 1000) / 1000;
+}
+
+// ====== 快捷键（localStorage.playerShortcuts，键名规范化对齐 spec 2.2） ======
+const KP_SHORTCUT_DEFAULTS = {
+  playorpause: [" "],
+  forward: ["ArrowRight"],
+  rewind: ["ArrowLeft"],
+  skip: ["K"],
+  next: ["N"],
+  prev: ["P"],
+  volumeup: ["ArrowUp"],
+  volumedown: ["ArrowDown"],
+  togglemute: ["M"],
+  fullscreen: ["F"],
+  exitfullscreen: ["Escape"],
+  screenshot: ["S"],
+  toggledanmaku: ["D"],
+  speed1: ["1"],
+  speed2: ["2"],
+  speed3: ["3"],
+  speedup: ["X"],
+  speeddown: ["Z"],
+};
+const KP_KEY_ALIASES = {
+  "Arrow Right": "ArrowRight",
+  "Arrow Up": "ArrowUp",
+  "Arrow Left": "ArrowLeft",
+  "Arrow Down": "ArrowDown",
+  "Space": " ",
+  "Spacebar": " ",
+  "Esc": "Escape",
+};
+// 单字符转大写（空格保持 " "），其余保持 ev.key（如 ArrowRight / Escape）
+function kpNormalizeShortcutKey(key) {
+  if (key == null) return "";
+  let s = String(key);
+  if (!s) return "";
+  if (Object.prototype.hasOwnProperty.call(KP_KEY_ALIASES, s)) s = KP_KEY_ALIASES[s];
+  if (s === " ") return " ";
+  if (s.length === 1) return s.toUpperCase();
+  return s;
+}
+function kpLoadShortcuts() {
+  let stored = {};
+  try {
+    const raw = JSON.parse(localStorage.getItem("playerShortcuts") || "{}");
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) stored = raw;
+  } catch (_) {}
+  const out = {};
+  for (const action of Object.keys(KP_SHORTCUT_DEFAULTS)) {
+    const raw = stored[action];
+    if (Array.isArray(raw)) {
+      const keys = [];
+      for (const k of raw) {
+        const norm = kpNormalizeShortcutKey(k);
+        if (norm && !keys.includes(norm)) keys.push(norm);
+      }
+      out[action] = keys; // 空数组 = 用户清空该 action 的绑定
+    } else {
+      out[action] = KP_SHORTCUT_DEFAULTS[action].slice();
+    }
+  }
+  return out;
+}
+function kpBuildShortcutMap(shortcuts) {
+  const map = new Map();
+  const src = shortcuts || KP_SHORTCUT_DEFAULTS;
+  for (const action of Object.keys(KP_SHORTCUT_DEFAULTS)) {
+    const keys = Array.isArray(src[action]) ? src[action] : KP_SHORTCUT_DEFAULTS[action];
+    for (const k of keys) {
+      const norm = kpNormalizeShortcutKey(k);
+      if (norm && !map.has(norm)) map.set(norm, action);
+    }
+  }
+  return map;
+}
+
+// ====== 手动弹幕源记忆（localStorage.danmakuManualSources） ======
+const KP_MANUAL_SOURCES_KEY = "danmakuManualSources";
+const KP_MANUAL_SOURCES_MAX = 20;
+function kpManualSourceKey(bid, plugin, seriesTitle) {
+  if (bid) return "bid:" + String(bid);
+  return "series:" + String(plugin || "") + ":" + String(seriesTitle || "");
+}
+function kpLoadManualSources() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(KP_MANUAL_SOURCES_KEY) || "{}");
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw;
+  } catch (_) {}
+  return {};
+}
+function kpSaveManualSources(sources) {
+  try { localStorage.setItem(KP_MANUAL_SOURCES_KEY, JSON.stringify(sources || {})); } catch (_) {}
+}
+// 校验/规整单条映射；无效返回 null
+function kpSanitizeManualMapping(m) {
+  if (!m || typeof m !== "object" || Array.isArray(m)) return null;
+  const episodes = Array.isArray(m.episodes)
+    ? m.episodes.map((e) => ({
+        episodeId: e && e.episodeId != null ? e.episodeId : "",
+        episodeTitle: e && e.episodeTitle != null ? String(e.episodeTitle) : "",
+      })).filter((e) => e.episodeId !== "" && e.episodeId != null)
+    : [];
+  if (!episodes.length) return null;
+  const baseEpisode = Math.max(1, parseInt(m.baseEpisode, 10) || 1);
+  let baseIndex = parseInt(m.baseIndex, 10);
+  if (!Number.isFinite(baseIndex) || baseIndex < 1) baseIndex = 1;
+  if (baseIndex > episodes.length) baseIndex = episodes.length;
+  return {
+    animeId: m.animeId != null ? m.animeId : null,
+    animeTitle: m.animeTitle != null ? String(m.animeTitle) : "",
+    episodes,
+    baseEpisode,
+    baseIndex,
+    updatedAt: kpNum(m.updatedAt, 0),
+  };
+}
+// 写入并裁剪到最多 max 条（按 updatedAt 新→旧）
+function kpPutManualSource(sources, key, mapping, max) {
+  const out = Object.assign({}, sources || {});
+  out[key] = mapping;
+  const limit = max || KP_MANUAL_SOURCES_MAX;
+  const entries = Object.entries(out).sort((a, b) => kpNum(b[1] && b[1].updatedAt, 0) - kpNum(a[1] && a[1].updatedAt, 0));
+  const kept = {};
+  for (const [k, v] of entries.slice(0, limit)) kept[k] = v;
+  return kept;
+}
+// 相对集数映射：target = baseIndex + (currentEpisode - baseEpisode)
+function kpManualTargetEpisode(mapping, currentEpisode) {
+  if (!mapping || !Array.isArray(mapping.episodes) || !mapping.episodes.length) return null;
+  const baseIndex = Math.max(1, parseInt(mapping.baseIndex, 10) || 1);
+  const baseEpisode = Math.max(1, parseInt(mapping.baseEpisode, 10) || 1);
+  const current = Math.max(1, parseInt(currentEpisode, 10) || 1);
+  const target = baseIndex + (current - baseEpisode);
+  if (target < 1 || target > mapping.episodes.length) return { target, episode: null };
+  return { target, episode: mapping.episodes[target - 1] };
+}
+function kpManualEpisodeLabel(mapping, target) {
+  const ep = mapping && Array.isArray(mapping.episodes) ? mapping.episodes[target - 1] : null;
+  const epTitle = (ep && ep.episodeTitle) || ("第 " + target + " 话");
+  return [mapping && mapping.animeTitle, epTitle].filter(Boolean).join(" · ");
+}
+function kpManualSummary(mapping) {
+  if (!mapping || !Array.isArray(mapping.episodes) || !mapping.episodes.length) return "";
+  const idx = kpClamp(parseInt(mapping.baseIndex, 10) || 1, 1, mapping.episodes.length);
+  const ep = mapping.episodes[idx - 1] || {};
+  const title = [mapping.animeTitle, ep.episodeTitle].filter(Boolean).join(" · ") || "手动弹幕源";
+  return title + "（第 " + (parseInt(mapping.baseEpisode, 10) || 1) + " 集 → 弹幕分集 " + idx + "）";
+}
+
+// 错误浮层友好提示（showPlayerError=false 时使用）
+const KP_FRIENDLY_ERROR_TEXT = "视频加载遇到问题，请稍后重试；如果仍然失败，可以返回上一页或更换视频来源。";
+
 // ====== 播放偏好（localStorage.playerPrefs 兼容旧版） ======
 const KP_PREF_DEFAULTS = {
   rate: 1.0,
@@ -125,25 +357,51 @@ const KP_PREF_DEFAULTS = {
   volume: 1.0,
   muted: false,
   autoNext: true,
+  autoPlay: true,
+  playResume: true,
+  privateMode: false,
   brightness: 1.0,
   pauseOnDanmakuEdit: null,
+  arrowKeySkipTime: 10,
+  longPressRate: 2.0,
+  controllerHideMs: 4000,
+  showPlayerError: true,
+  playerDebugMode: false,
+  playerLogLevel: 2,
+  disableAnimations: false,
+  brightnessVolumeGesture: true,
 };
 function kpLoadPrefs() {
   let stored = {};
-  try { stored = JSON.parse(localStorage.getItem("playerPrefs") || "{}") || {}; } catch (_) {}
+  try {
+    const raw = JSON.parse(localStorage.getItem("playerPrefs") || "{}");
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) stored = raw;
+  } catch (_) {}
   const out = Object.assign({}, KP_PREF_DEFAULTS, stored);
-  out.rate = KP_PLAY_SPEEDS.includes(Number(out.rate)) ? Number(out.rate) : 1.0;
-  out.fit = ["contain", "cover", "fill"].includes(out.fit) ? out.fit : "contain";
-  out.skip = Number.isFinite(Number(out.skip)) && Number(out.skip) > 0 ? Math.round(Number(out.skip)) : 80;
-  out.volume = Number.isFinite(Number(out.volume)) ? kpClamp(Number(out.volume), 0, 1) : 1.0;
+  const rate = Number(out.rate);
+  out.rate = Number.isFinite(rate) && rate >= 0.25 && rate <= 3.0 ? Math.round(rate * 100) / 100 : 1.0;
+  out.fit = ["contain", "cover", "fill", "4:3"].includes(out.fit) ? out.fit : "contain";
+  out.skip = Math.round(kpClamp(kpNum(out.skip, 80), 10, 300));
+  out.volume = kpClamp(kpNum(out.volume, 1.0), 0, 1);
   out.muted = !!out.muted;
   out.autoNext = out.autoNext !== false;
-  out.brightness = Number.isFinite(Number(out.brightness)) ? kpClamp(Number(out.brightness), 0.15, 1) : 1.0;
+  out.autoPlay = out.autoPlay !== false;
+  out.playResume = out.playResume !== false;
+  out.privateMode = !!out.privateMode;
+  out.brightness = kpClamp(kpNum(out.brightness, 1.0), 0.15, 1);
   if (out.pauseOnDanmakuEdit == null) {
     try { out.pauseOnDanmakuEdit = !window.matchMedia("(hover: hover) and (pointer: fine)").matches; }
     catch (_) { out.pauseOnDanmakuEdit = false; }
   }
   out.pauseOnDanmakuEdit = !!out.pauseOnDanmakuEdit;
+  out.arrowKeySkipTime = Math.round(kpClamp(kpNum(out.arrowKeySkipTime, 10), 0, 15));
+  out.longPressRate = Math.round(kpClamp(kpNum(out.longPressRate, 2.0), 1.25, 3.0) * 100) / 100;
+  out.controllerHideMs = kpClamp(Math.round(kpNum(out.controllerHideMs, 4000) / 500) * 500, 1500, 15000);
+  out.showPlayerError = out.showPlayerError !== false;
+  out.playerDebugMode = !!out.playerDebugMode;
+  out.playerLogLevel = Math.round(kpClamp(kpNum(out.playerLogLevel, 2), 0, 3));
+  out.disableAnimations = !!out.disableAnimations;
+  out.brightnessVolumeGesture = out.brightnessVolumeGesture !== false;
   return out;
 }
 function kpSavePrefs(prefs) {
@@ -182,12 +440,14 @@ class DanmakuLayer {
     this.activeFixed = [];
     this.lanes = { rolling: [], top: [], bottom: [] };
     this.lineH = 40;
-    this.lastTime = -Infinity;
+    this.lastTime = -Infinity; // 视频时间轴（已减 timeOffset）
+    this.lastRaw = null;       // 原始 video.currentTime，用于跳转检测与 dtVideo
+    this.lastOffset = 0;       // 上次重置时的 timeOffset（检测外部直接改 config.timeOffset）
+    this.playClock = 0;        // 真实播放秒数（followSpeed=false 与固定弹幕用）
     this.cssWidth = 0;
     this.cssHeight = 0;
     this.dpr = 0;
     this.rafId = null;
-    this.lastTickAt = 0;
     this.resizeObs = new ResizeObserver(() => this.resize());
     this.resizeObs.observe(container);
     this.resize();
@@ -210,7 +470,10 @@ class DanmakuLayer {
       showBottom: false,
       border: true,
       borderSize: 1.5,
-      timeOffset: 0.0,
+      color: true,
+      fontWeight: 6,
+      timeOffset: 0,
+      timeOffsetVersion: KP_TIME_OFFSET_VERSION,
       shield: [],
     };
   }
@@ -218,18 +481,30 @@ class DanmakuLayer {
   loadConfig() {
     const base = this.defaultConfig();
     try {
-      const stored = JSON.parse(localStorage.getItem("danmakuConfig") || "{}") || {};
+      let stored = JSON.parse(localStorage.getItem("danmakuConfig") || "{}");
+      if (!stored || typeof stored !== "object" || Array.isArray(stored)) stored = {};
       const cfg = Object.assign({}, base, stored);
-      // 旧版字段：speed = 滚动时长；兼容迁移
+      // 旧版字段：speed = 滚动时长；兼容迁移（保留原字段，duration 优先）
       if (stored.duration == null && stored.speed != null) cfg.duration = Number(stored.speed) || base.duration;
       if (!Array.isArray(cfg.shield)) cfg.shield = [];
-      cfg.fontSize = kpClamp(Number(cfg.fontSize) || base.fontSize, 10, 48);
-      cfg.opacity = kpClamp(Number(cfg.opacity), 0.1, 1);
-      cfg.area = kpClamp(Number(cfg.area), 0, 1);
-      cfg.lineHeight = kpClamp(Number(cfg.lineHeight), 0, 3);
-      cfg.duration = kpClamp(Number(cfg.duration) || 8, 2, 16);
-      cfg.timeOffset = Number(cfg.timeOffset) || 0;
+      cfg.shield = cfg.shield.map((x) => String(x == null ? "" : x)).filter((x) => x.trim() !== "");
+      cfg.fontSize = kpClamp(kpNum(cfg.fontSize, base.fontSize), 10, 48);
+      cfg.opacity = kpClamp(kpNum(cfg.opacity, base.opacity), 0.1, 1);
+      cfg.area = kpClamp(kpNum(cfg.area, base.area), 0.1, 1);
+      cfg.lineHeight = kpClamp(kpNum(cfg.lineHeight, base.lineHeight), 0, 3);
+      cfg.duration = kpClamp(kpNum(cfg.duration, base.duration), 2, 16);
+      cfg.borderSize = kpClamp(kpNum(cfg.borderSize, base.borderSize), 0.5, 4);
+      cfg.fontWeight = Math.round(kpClamp(kpNum(cfg.fontWeight, base.fontWeight), 1, 9));
+      // 时间校准：整数秒 -180..180；正值=延后；旧版正值=提前，迁移时取反一次
+      cfg.timeOffset = kpMigrateTimeOffset(stored);
+      cfg.timeOffsetVersion = KP_TIME_OFFSET_VERSION;
       cfg.enabled = cfg.enabled !== false;
+      cfg.followSpeed = cfg.followSpeed !== false;
+      cfg.showScroll = cfg.showScroll !== false;
+      cfg.showTop = cfg.showTop !== false;
+      cfg.showBottom = cfg.showBottom === true;
+      cfg.border = cfg.border !== false;
+      cfg.color = cfg.color !== false;
       return cfg;
     } catch (_) {
       return base;
@@ -237,17 +512,24 @@ class DanmakuLayer {
   }
 
   saveConfig() {
-    try { localStorage.setItem("danmakuConfig", JSON.stringify(this.config)); } catch (_) {}
+    try {
+      this.config.timeOffset = kpClampTimeOffset(this.config.timeOffset);
+      this.config.timeOffsetVersion = KP_TIME_OFFSET_VERSION;
+      localStorage.setItem("danmakuConfig", JSON.stringify(this.config));
+    } catch (_) {}
   }
 
   setConfig(patch, opts) {
     opts = opts || {};
     const before = Object.assign({}, this.config);
     Object.assign(this.config, patch);
+    // 时间校准始终规范为整数秒 -180..180 并写入 version=2（与 app.js 契约一致）
+    this.config.timeOffset = kpClampTimeOffset(this.config.timeOffset);
+    this.config.timeOffsetVersion = KP_TIME_OFFSET_VERSION;
     if (opts.save !== false) this.saveConfig();
     this.applyVisibility();
-    const layoutChanged = ["fontSize", "area", "lineHeight"].some((k) => before[k] !== this.config[k]);
-    const contentChanged = ["timeOffset", "shield", "showScroll", "showTop", "showBottom"].some((k) => JSON.stringify(before[k]) !== JSON.stringify(this.config[k]));
+    const layoutChanged = ["fontSize", "area", "lineHeight", "fontWeight", "borderSize"].some((k) => before[k] !== this.config[k]);
+    const contentChanged = ["timeOffset", "shield", "showScroll", "showTop", "showBottom", "color", "duration", "followSpeed"].some((k) => JSON.stringify(before[k]) !== JSON.stringify(this.config[k]));
     if (JSON.stringify(before.shield) !== JSON.stringify(this.config.shield)) this.rebuildFiltered();
     if (layoutChanged) this.recomputeLanes();
     if (contentChanged || layoutChanged) this.resetToCurrent();
@@ -260,9 +542,31 @@ class DanmakuLayer {
     else this.canvas.style.display = "none";
   }
 
+  rawTime() {
+    const t = this.video && isFinite(this.video.currentTime) ? Number(this.video.currentTime) : 0;
+    return isFinite(t) ? t : 0;
+  }
+
+  playbackRate() {
+    const r = this.video ? Number(this.video.playbackRate) : 1;
+    return Number.isFinite(r) && r > 0 ? r : 1;
+  }
+
+  offset() {
+    return kpClampTimeOffset(this.config.timeOffset);
+  }
+
+  // 视频时间轴（已按校准偏移）：正值 offset = 延后（nowTime = currentTime - offset）
   time() {
-    const base = this.video && isFinite(this.video.currentTime) ? this.video.currentTime : 0;
-    return base + (Number(this.config.timeOffset) || 0);
+    return this.rawTime() - this.offset();
+  }
+
+  baseDuration() {
+    return Math.max(1.5, kpNum(this.config.duration, 8));
+  }
+
+  isPlaying() {
+    return !!(this.video && !this.video.paused && !this.video.ended);
   }
 
   resize() {
@@ -323,8 +627,12 @@ class DanmakuLayer {
   }
 
   resetToCurrent() {
-    const now = this.time();
+    const raw = this.rawTime();
+    const now = raw - this.offset();
+    this.lastRaw = raw;
     this.lastTime = now;
+    this.lastOffset = this.offset();
+    this.playClock = 0;
     this.activeRolling = [];
     this.activeFixed = [];
     const lanes = this.lanes;
@@ -343,11 +651,8 @@ class DanmakuLayer {
 
   start() {
     if (this.rafId != null) return;
-    const tick = (now) => {
-      if (!this.lastTickAt) this.lastTickAt = now;
-      const dt = Math.min(0.1, (now - this.lastTickAt) / 1000);
-      this.lastTickAt = now;
-      this.update(dt);
+    const tick = () => {
+      this.update();
       this.render();
       this.rafId = requestAnimationFrame(tick);
     };
@@ -357,7 +662,6 @@ class DanmakuLayer {
   stop() {
     if (this.rafId != null) cancelAnimationFrame(this.rafId);
     this.rafId = null;
-    this.lastTickAt = 0;
   }
 
   dispose() {
@@ -366,26 +670,67 @@ class DanmakuLayer {
     try { this.canvas.remove(); } catch (_) {}
   }
 
-  update(dt) {
-    if (!this.config.enabled || !this.filtered.length || !this.video) return;
-    const now = this.time();
-    const rate = Math.max(1, this.video.playbackRate || 1);
-    if (!isFinite(this.lastTime) || now < this.lastTime - 0.5 || now - this.lastTime > Math.max(1.5, rate * 1.2)) {
+  // 以视频时间轴为基准推进：
+  // - followSpeed=true：nowTime = currentTime - timeOffset，位置按视频时间计算，倍速自动生效；
+  // - followSpeed=false / 固定弹幕：playClock 按 dtVideo/rate 累积真实播放秒数，暂停/缓冲冻结；
+  // - 掉帧不 clamp、不丢时间；跳转清屏；暂停/缓冲不重置。
+  update() {
+    if (!this.config.enabled || !this.video) return;
+    const raw0 = this.rawTime();
+    const rate = this.playbackRate();
+    // 跳转检测：前向 max(1.5, rate*1.2)，后向 >0.5s；暂停/缓冲/掉帧不触发
+    // 外部若直接改了 config.timeOffset（未走 setConfig），这里也会检测并重置
+    if (this.lastOffset !== this.offset() || this.lastRaw == null || !isFinite(this.lastTime)) {
       this.resetToCurrent();
+    } else {
+      const dtRaw = raw0 - this.lastRaw;
+      const forwardLimit = Math.max(1.5, rate * 1.2);
+      if (dtRaw > forwardLimit || dtRaw < -0.5) this.resetToCurrent();
     }
-    this.lastTime = now;
-    if (this.video.paused && !this.video.ended) return;
+    const rawNow = this.rawTime();
+    const nowTime = rawNow - this.offset();
+    const dtVideo = this.lastRaw == null ? 0 : rawNow - this.lastRaw;
+    const playing = this.isPlaying();
+    // playClock：真实播放秒数；仅在播放且视频时间实际前进时累加（暂停/缓冲 currentTime 停滞不累加）
+    if (playing && dtVideo > 0) {
+      this.playClock += dtVideo / rate;
+    }
+    this.lastRaw = rawNow;
+    this.lastTime = nowTime;
 
-    while (this.cursor < this.filtered.length && (this.filtered[this.cursor].time || 0) <= now) {
-      this.emit(this.filtered[this.cursor]);
-      this.cursor++;
+    // 发射：暂停/结束时不发射；缓冲时 currentTime 停滞，只在停滞点补发到期弹幕
+    if (playing && this.filtered.length) {
+      while (this.cursor < this.filtered.length && (this.filtered[this.cursor].time || 0) <= nowTime) {
+        this.emit(this.filtered[this.cursor], nowTime);
+        this.cursor++;
+      }
     }
-    for (const d of this.activeRolling) d.x -= d.speed * dt;
-    this.activeRolling = this.activeRolling.filter((d) => d.x + d.width > 0);
-    this.activeFixed = this.activeFixed.filter((d) => now < d.endTime);
+
+    // 位置完全由时间轴计算，不做 rAF dt 积分（掉帧/卡顿不丢时间）
+    const follow = this.config.followSpeed !== false;
+    const D = this.baseDuration();
+    const W = this.cssWidth;
+    if (this.activeRolling.length) {
+      const rolling = [];
+      for (const d of this.activeRolling) {
+        const progress = follow ? (nowTime - d.startTime) / D : (this.playClock - d.startClock) / D;
+        if (progress >= 1) continue;
+        d.x = W - progress * (W + d.width);
+        rolling.push(d);
+      }
+      this.activeRolling = rolling;
+    }
+    if (this.activeFixed.length) {
+      const fixed = [];
+      for (const d of this.activeFixed) {
+        if (this.playClock >= d.endClock) continue;
+        fixed.push(d);
+      }
+      this.activeFixed = fixed;
+    }
   }
 
-  emit(item) {
+  emit(item, nowTime) {
     const W = this.cssWidth, H = this.cssHeight;
     if (!W || !H) return;
     const type = Number(item.type) || 1;
@@ -396,52 +741,61 @@ class DanmakuLayer {
     if (!isBottom && !isTop && !this.config.showScroll) return;
 
     const fontSize = Number(this.config.fontSize) || 25;
-    this.ctx.font = "600 " + fontSize + 'px "MiSans", "PingFang SC", "Microsoft YaHei", sans-serif';
+    const weight = Math.round(kpClamp(kpNum(this.config.fontWeight, 6), 1, 9)) * 100;
+    this.ctx.font = weight + " " + fontSize + 'px "MiSans", "PingFang SC", "Microsoft YaHei", sans-serif';
     const width = this.ctx.measureText(item.message).width;
     let color = "#FFFFFF";
     if (item.self) color = "#BCF0B4";
-    else if (item.color != null) {
+    else if (this.config.color !== false && item.color != null) {
       const n = Number(item.color) || 0;
       color = "#" + (n & 0xffffff).toString(16).padStart(6, "0");
     }
     const usableH = Math.max(40, H * kpClamp(Number(this.config.area), 0.1, 1));
-    const now = this.time();
+    const follow = this.config.followSpeed !== false;
+    const D = this.baseDuration();
+    const nowTimeVal = nowTime == null ? this.time() : nowTime;
 
     if (!isBottom && !isTop) {
-      const rate = this.config.followSpeed ? (this.video.playbackRate || 1) : 1;
-      const duration = Math.max(1.5, (Number(this.config.duration) || 8) / Math.max(0.25, rate));
-      const speed = (W + width) / duration;
+      const nowClock = follow ? nowTimeVal : this.playClock;
       const lanes = this.lanes.rolling;
       let lane = -1;
       for (let i = 0; i < lanes.length; i++) {
-        if (lanes[i] <= now) { lane = i; break; }
+        if (lanes[i] <= nowClock) { lane = i; break; }
       }
       if (lane < 0) return;
-      lanes[lane] = now + (width + 18) / speed + 0.05;
+      const startTime = kpNum(item.time, 0);
+      const startClock = follow ? startTime : this.playClock;
+      // 轨道释放按所用时钟；晚发射时至少占用到 nowClock + 0.05，避免重叠
+      const travel = D * (width + 18) / (W + width);
+      lanes[lane] = Math.max(nowClock, startClock + travel) + 0.05;
       const y = 6 + lane * this.lineH + fontSize;
       if (y > usableH + fontSize) return;
-      this.activeRolling.push({ message: item.message, x: W, y, width, speed, color, self: !!item.self });
+      const progress = (nowClock - startClock) / D;
+      const x = W - progress * (W + width);
+      this.activeRolling.push({ message: item.message, x, y, width, color, self: !!item.self, startTime, startClock });
     } else {
       const lanes = isTop ? this.lanes.top : this.lanes.bottom;
       let lane = -1;
       for (let i = 0; i < lanes.length; i++) {
-        if (lanes[i] <= now) { lane = i; break; }
+        if (lanes[i] <= this.playClock) { lane = i; break; }
       }
       if (lane < 0) return;
+      // 固定弹幕：真实播放 4 秒（playClock），暂停/缓冲冻结
       const duration = 4;
-      lanes[lane] = now + duration;
+      lanes[lane] = this.playClock + duration;
       const y = isTop
         ? 6 + lane * this.lineH + fontSize
         : usableH - lane * this.lineH - 8;
       if (y < fontSize) return;
-      this.activeFixed.push({ message: item.message, x: Math.max(4, (W - width) / 2), y, width, color, endTime: now + duration, self: !!item.self });
+      this.activeFixed.push({ message: item.message, x: Math.max(4, (W - width) / 2), y, width, color, endClock: this.playClock + duration, self: !!item.self });
     }
   }
 
   addLocal(message) {
     if (!message) return;
-    const item = { time: this.time(), type: 1, color: 0, message: String(message), self: true };
-    this.emit(item);
+    const t = this.time();
+    const item = { time: t, type: 1, color: 0, message: String(message), self: true };
+    this.emit(item, t);
   }
 
   clear() {
@@ -460,8 +814,9 @@ class DanmakuLayer {
     ctx.clearRect(0, 0, this.cssWidth, this.cssHeight);
     if (!this.activeRolling.length && !this.activeFixed.length) return;
     const fontSize = Number(this.config.fontSize) || 25;
-    const borderSize = Number(this.config.borderSize) || 1.5;
-    ctx.font = "600 " + fontSize + 'px "MiSans", "PingFang SC", "Microsoft YaHei", sans-serif';
+    const borderSize = kpClamp(kpNum(this.config.borderSize, 1.5), 0.5, 4);
+    const weight = Math.round(kpClamp(kpNum(this.config.fontWeight, 6), 1, 9)) * 100;
+    ctx.font = weight + " " + fontSize + 'px "MiSans", "PingFang SC", "Microsoft YaHei", sans-serif';
     ctx.textBaseline = "alphabetic";
     ctx.globalAlpha = kpClamp(Number(this.config.opacity), 0.1, 1);
     ctx.lineJoin = "round";
@@ -542,6 +897,10 @@ class PlayerPage {
 
     this.prefs = kpLoadPrefs();
     this.brightness = this.prefs.brightness;
+    this.shortcuts = kpLoadShortcuts();
+    this.shortcutMap = kpBuildShortcutMap(this.shortcuts);
+    this.manualSourceKey = kpManualSourceKey(this.bid, this.plugin, this.seriesTitle);
+    this.manualSources = kpLoadManualSources();
     this.roads = [];
     this.roadsError = "";
     this.history = null;
@@ -554,6 +913,7 @@ class PlayerPage {
     this.danmakuLoading = false;
     this.danmakuError = false;
     this.danmakuSourceLabel = "";
+    this.danmakuSeq = 0;
     this.collectType = 0;
     this.collectAvailable = false;
     this.tab = "episodes";
@@ -577,7 +937,9 @@ class PlayerPage {
     this.hudTimer = null;
     this.ticker = null;
     this.progressTimer = null;
-    this.rightKey = null;
+    this.forwardKey = null;
+    this.wheelAccum = 0;
+    this.wheelResetTimer = null;
     this.fullscreenPseudo = false;
     this.shotTimer = null;
     this.lastProgressSent = 0;
@@ -606,7 +968,7 @@ class PlayerPage {
     $app.innerHTML = "";
     window.scrollTo(0, 0);
 
-    this.root = el("div", { class: "kp-root kp-controls-visible", tabindex: "-1" });
+    this.root = el("div", { class: "kp-root kp-controls-visible" + (this.prefs.disableAnimations ? " kp-no-anim" : ""), tabindex: "-1" });
     this.stage = el("div", { class: "kp-stage" });
     this.frame = el("div", { class: "kp-video-frame" });
     this.video = el("video", {
@@ -669,7 +1031,7 @@ class PlayerPage {
     this.titleEl = el("div", { class: "kp-title" });
     const actions = el("div", { class: "kp-top-actions" });
 
-    this.forwardBtn = this.iconBtn(KP_FORWARD_80_SVG, "快进 " + this.prefs.skip + " 秒，长按修改时间");
+    this.forwardBtn = this.iconBtn(kpForwardIcon(this.prefs.skip), "快进 " + this.prefs.skip + " 秒，长按修改时间");
     this.bindSkipButton(this.forwardBtn);
 
     this.shotBtn = this.iconBtn("photo_camera", "截图");
@@ -805,12 +1167,37 @@ class PlayerPage {
     for (const k of Object.keys(this.tabBtns)) this.tabBtns[k].classList.toggle("is-active", k === this.tab);
   }
 
+  applyRootFlags() {
+    if (!this.root) return;
+    const noAnim = !!this.prefs.disableAnimations;
+    this.root.classList.toggle("kp-no-anim", noAnim);
+    if (!noAnim) return;
+    // 兜底：若 app 的 styles.css 尚未提供 .kp-root.kp-no-anim 规则，这里补一份等价样式
+    if (!document.getElementById("kp-no-anim-style")) {
+      const st = document.createElement("style");
+      st.id = "kp-no-anim-style";
+      st.dataset.kpOwned = "1";
+      st.textContent = ".kp-root.kp-no-anim, .kp-root.kp-no-anim *, .kp-root.kp-no-anim *::before, .kp-root.kp-no-anim *::after { transition-duration: 0.001ms !important; transition-delay: 0s !important; animation-duration: 0.001ms !important; animation-delay: 0s !important; animation-iteration-count: 1 !important; scroll-behavior: auto !important; }";
+      document.head.append(st);
+    }
+  }
+
+  updateSkipUI() {
+    if (!this.forwardBtn) return;
+    const sec = Math.round(kpNum(this.prefs.skip, 80));
+    this.forwardBtn.innerHTML = kpForwardIcon(sec);
+    this.forwardBtn.title = "快进 " + sec + " 秒，长按修改时间";
+    this.forwardBtn.setAttribute("aria-label", this.forwardBtn.title);
+  }
+
   applyInitialUI() {
+    this.applyRootFlags();
     this.video.playbackRate = this.prefs.rate;
     this.video.volume = this.prefs.volume;
     this.video.muted = this.prefs.muted;
     this.applyAspect();
     this.applyBrightness();
+    this.updateSkipUI();
     this.updateSpeedUI();
     this.updatePlayUI();
     this.updateTimeUI();
@@ -915,6 +1302,7 @@ class PlayerPage {
     this.on(window, "resize", () => this.onResize());
     this.on(window, "orientationchange", () => setTimeout(() => this.onResize(), 120));
     this.on(window, "pagehide", () => { this.reportProgress(true); });
+    this.on(window, "blur", () => this.releaseForwardKey());
     this.on(document, "visibilitychange", () => { if (document.visibilityState === "hidden") this.reportProgress(true); });
     this.on(document, "fullscreenchange", () => this.onFullscreenChange());
     this.on(this.video, "webkitbeginfullscreen", () => this.updateFullscreenUI());
@@ -953,7 +1341,9 @@ class PlayerPage {
     const epJob = (this.plugin && this.src)
       ? fetchJson("/api/episodes?plugin=" + encodeURIComponent(this.plugin) + "&src=" + encodeURIComponent(this.src))
       : Promise.resolve({ roads: [] });
-    const histJob = (this.bid && this.plugin)
+    // 隐身模式 / 关闭续播时不需要历史记录（避免无意义请求与续播）
+    const wantHistory = !!(this.bid && this.plugin) && !this.prefs.privateMode && this.prefs.playResume !== false;
+    const histJob = wantHistory
       ? fetchJson("/api/history?bangumiId=" + encodeURIComponent(this.bid) + "&pluginName=" + encodeURIComponent(this.plugin))
       : Promise.resolve(null);
     const [epRes, histRes] = await Promise.allSettled([epJob, histJob]);
@@ -1013,7 +1403,7 @@ class PlayerPage {
     if (this.destroyed || seq !== this.switchSeq) return;
     if (err) {
       this.showError("暂时无法播放", this.mapResolveError(err));
-      this.log("resolve error", err.message);
+      this.log("resolve error", err.message, 1);
       return;
     }
     await this.applySource(data, seq);
@@ -1058,7 +1448,7 @@ class PlayerPage {
     } catch (e) {
       if (this.destroyed || seq !== this.switchSeq) return;
       this.showError("暂时无法播放", this.mapResolveError(e));
-      this.log("resolve error", e.message);
+      this.log("resolve error", e.message, 1);
       return;
     }
     if (this.destroyed || seq !== this.switchSeq) return;
@@ -1067,6 +1457,12 @@ class PlayerPage {
 
   resetForEpisode() {
     this.ready = false;
+    // 作废在途弹幕请求（切集/切线路/自动下一集），避免旧弹幕覆盖新集
+    this.danmakuSeq = (this.danmakuSeq || 0) + 1;
+    this.danmakuLoading = false;
+    this.danmakuError = false;
+    this.wheelAccum = 0;
+    if (this.wheelResetTimer) { clearTimeout(this.wheelResetTimer); this.wheelResetTimer = null; }
     this.root.classList.remove("kp-ready");
     this.disposeMedia();
     if (this.danmaku) this.danmaku.clear();
@@ -1074,6 +1470,7 @@ class PlayerPage {
     this.updatePlayUI();
     this.updateTimeUI();
     this.updateBufferUI();
+    this.updateDanmakuUI();
     this.showLoading("视频资源解析中");
   }
 
@@ -1123,7 +1520,7 @@ class PlayerPage {
               useHlsJs = typeof Hls !== "undefined" && Hls.isSupported();
             } catch (e) {
               if (!nativeHlsSupported(video)) throw e;
-              this.log("hls", "hls.js load failed, fallback to native");
+              this.log("hls", "hls.js load failed, fallback to native", 3);
             }
           }
           if (looksHls && useHlsJs) {
@@ -1138,21 +1535,24 @@ class PlayerPage {
             let netRetry = 0, mediaRetry = 0;
             hls.on(Hls.Events.ERROR, (_, info) => {
               if (!info.fatal) return;
-              this.log("hls", info.type + " / " + info.details);
+              this.log("hls", info.type + " / " + info.details, 3);
               if (info.type === Hls.ErrorTypes.NETWORK_ERROR && netRetry < 2) { netRetry++; hls.startLoad(); return; }
               if (info.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetry < 2) { mediaRetry++; hls.recoverMediaError(); return; }
               const msg = "HLS 错误：" + (info.details || info.type);
               if (settled) {
-                if (!this.destroyed && (seq == null || seq === this.switchSeq)) this.showError("暂时无法播放", "加载失败，请尝试更换其他视频来源（" + msg + "）");
+                if (!this.destroyed && (seq == null || seq === this.switchSeq)) {
+                  this.log("hls error", msg, 1);
+                  this.showError("暂时无法播放", "加载失败，请尝试更换其他视频来源（" + msg + "）");
+                }
                 return;
               }
               finish(reject, new Error(msg));
             });
-            hls.on(Hls.Events.MANIFEST_PARSED, () => this.log("hls", "manifest parsed"));
+            hls.on(Hls.Events.MANIFEST_PARSED, () => this.log("hls", "manifest parsed", 3));
             hls.loadSource(data.playUrl);
             hls.attachMedia(video);
           } else {
-            if (looksHls) this.log("hls", "using native hls");
+            if (looksHls) this.log("hls", "using native hls", 3);
             video.src = data.playUrl;
             video.load();
           }
@@ -1165,14 +1565,14 @@ class PlayerPage {
 
   async applySource(data, seq) {
     this.source = data;
-    this.log("resolve", (data.pluginName || "") + " / " + (data.streamType || "unknown"));
+    this.log("resolve", (data.pluginName || "") + " / " + (data.streamType || "unknown"), 3);
     this.showLoading("视频资源解析成功, 播放器加载中");
     try {
       await this.attachAndWait(data, seq);
     } catch (e) {
       if (this.destroyed || seq !== this.switchSeq) return;
       this.showError("暂时无法播放", this.mapPlayError(e));
-      this.log("error", e.message);
+      this.log("error", e.message, 1);
       return;
     }
     if (this.destroyed || seq !== this.switchSeq) return;
@@ -1195,12 +1595,19 @@ class PlayerPage {
     this.startTicker();
     this.startProgressTimer();
     this.tryResume();
-    try {
-      await this.video.play();
-    } catch (_) {
-      this.log("autoplay", "浏览器阻止自动播放，等待用户点击播放");
+    if (this.prefs.autoPlay === false) {
+      // 关闭自动播放：解析完成后停在首帧/续播位置，等待用户点击播放
+      this.log("autoplay", "自动播放已关闭，等待用户点击播放", 3);
       this.updatePlayUI();
       this.showControls();
+    } else {
+      try {
+        await this.video.play();
+      } catch (_) {
+        this.log("autoplay", "浏览器阻止自动播放，等待用户点击播放", 3);
+        this.updatePlayUI();
+        this.showControls();
+      }
     }
     this.loadDanmaku(seq);
     if (!this.collectAvailable) this.loadCollect();
@@ -1209,6 +1616,7 @@ class PlayerPage {
   }
 
   tryResume() {
+    if (this.prefs.privateMode || this.prefs.playResume === false) return;
     if (!this.history || !this.history.progresses) return;
     const prog = this.history.progresses[String(this.episode)];
     if (!prog || !(prog.progressMs > 5000)) return;
@@ -1251,12 +1659,13 @@ class PlayerPage {
   showError(title, msg) {
     this.loading = false;
     this.ready = false;
-    this.error = { title, msg };
+    const detailed = this.prefs.showPlayerError !== false;
+    this.error = { title, msg, detail: msg, detailed };
     this.root.classList.remove("kp-ready", "kp-loading-active");
     this.root.classList.add("kp-error-active");
     this.loadingEl.style.display = "none";
     this.errorTitle.textContent = title || "暂时无法播放";
-    this.errorMsg.textContent = msg || "";
+    this.errorMsg.textContent = detailed ? (msg || "") : KP_FRIENDLY_ERROR_TEXT;
     this.errorEl.style.display = "flex";
     this.hideBuffering();
     this.controlsVisible = true;
@@ -1273,11 +1682,16 @@ class PlayerPage {
 
   showBuffering() {
     if (!this.dom || !this.dom.buffering) return;
+    if (this.dom.buffering.classList.contains("is-active")) return;
     this.dom.buffering.classList.add("is-active");
+    this.log("buffer", "开始缓冲", 3);
   }
 
   hideBuffering() {
-    if (this.dom && this.dom.buffering) this.dom.buffering.classList.remove("is-active");
+    if (!this.dom || !this.dom.buffering) return;
+    if (!this.dom.buffering.classList.contains("is-active")) return;
+    this.dom.buffering.classList.remove("is-active");
+    this.log("buffer", "缓冲结束", 3);
   }
 
   onVideoError() {
@@ -1286,7 +1700,7 @@ class PlayerPage {
     const map = { 1: "播放被中止", 2: "网络错误", 3: "视频解码失败", 4: "浏览器不支持该视频格式" };
     const msg = err && map[err.code] ? map[err.code] : "播放器报告错误";
     this.showError("暂时无法播放", "加载失败，请尝试更换其他视频来源（" + msg + "）");
-    this.log("video error", msg);
+    this.log("video error", msg, 1);
   }
 
   // ---------- 控件显隐 ----------
@@ -1327,15 +1741,17 @@ class PlayerPage {
 
   resetHideTimer() {
     this.clearHideTimer();
-    const tick = (delay) => {
+    // 控制栏自动隐藏时间来自 playerPrefs.controllerHideMs（1500–15000ms）
+    const delay = kpClamp(kpNum(this.prefs.controllerHideMs, 4000), 1500, 15000);
+    const tick = (ms) => {
       this.hideTimer = setTimeout(() => {
         this.hideTimer = null;
         if (this.destroyed) return;
         if (this.canHideControls()) this.hideControls();
         else if (this.controlsVisible) tick(700);
-      }, delay);
+      }, ms);
     };
-    tick(4000);
+    tick(delay);
   }
 
   holdControls(key) {
@@ -1371,7 +1787,11 @@ class PlayerPage {
     if (this.video.paused || this.video.ended) {
       if (this.video.ended) this.video.currentTime = 0;
       const p = this.video.play();
-      if (p && p.catch) p.catch(() => { toast("播放失败，请重试"); this.updatePlayUI(); });
+      if (p && p.catch) p.catch((e) => {
+        toast("播放失败，请重试");
+        this.log("play error", (e && e.message) || "", 1);
+        this.updatePlayUI();
+      });
     } else {
       this.video.pause();
     }
@@ -1417,14 +1837,15 @@ class PlayerPage {
   }
 
   setRate(s) {
-    s = Number(s) || 1;
-    if (!KP_PLAY_SPEEDS.includes(s)) s = 1;
-    this.prefs.rate = s;
+    let n = Number(s);
+    if (!Number.isFinite(n)) n = 1;
+    n = Math.round(kpClamp(n, 0.25, 3.0) * 100) / 100;
+    this.prefs.rate = n;
     kpSavePrefs(this.prefs);
-    if (this.video) this.video.playbackRate = s;
+    if (this.video) this.video.playbackRate = n;
     this.updateSpeedUI();
-    this.log("speed", kpFormatSpeed(s));
-    this.showSpeedHud(s);
+    this.log("speed", kpFormatSpeed(n));
+    this.showSpeedHud(n);
   }
 
   updateSpeedUI() {
@@ -1501,6 +1922,12 @@ class PlayerPage {
   back() {
     this.reportProgress(true);
     try { if (document.fullscreenElement) document.exitFullscreen().catch(() => {}); } catch (_) {}
+    // 走 Kazumi 应用内上一层级（app.js 维护导航栈），不再直接 history.back()
+    const fallback = this.bid ? "/bangumi?id=" + this.bid : "/home";
+    if (typeof window.kazumiNavigateBack === "function") {
+      try { window.kazumiNavigateBack(fallback); return; } catch (_) {}
+    }
+    // 兼容旧版 app.js（未提供导航栈接口时回退原有行为）
     if (window.history.length > 1) window.history.back();
     else if (this.bid) go("/bangumi", { id: this.bid });
     else go("/home");
@@ -1560,7 +1987,7 @@ class PlayerPage {
       this.showHud({ kind: "brightness", icon: "brightness_high", title: "亮度 " + pct + "%", sub: "上下滑动调整画面亮度", progress: v, duration: 900 });
     } else {
       const icon = v <= 0 ? "volume_off" : v < 0.45 ? "volume_down" : "volume_up";
-      this.showHud({ kind: "volume", icon, title: "音量 " + pct + "%", sub: "上下滑动 / 滚轮调整", progress: v, duration: 900 });
+      this.showHud({ kind: "volume", icon, title: "音量 " + pct + "%", sub: "上下滑动 / 滚轮调整（每格 5%）", progress: v, duration: 900 });
     }
   }
 
@@ -1772,9 +2199,14 @@ class PlayerPage {
     const pp = this.buildParams();
     const qs = Object.entries(pp).map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v)).join("&");
     try { history.replaceState(history.state, "", "#/play?" + qs); } catch (_) {}
+    // 让 app.js 导航栈把栈顶同步为新的播放 URL（下一集不压栈）
+    if (typeof window.kazumiSyncRoute === "function") {
+      try { window.kazumiSyncRoute(); } catch (_) {}
+    }
   }
 
   reportProgress(beacon) {
+    if (this.prefs.privateMode) return; // 隐身模式不上报观看进度
     if (!this.bid || !this.plugin || !this.video || !this.episodeUrl) return;
     const t = this.video.currentTime || 0;
     if (!(t >= 5)) return;
@@ -1807,6 +2239,7 @@ class PlayerPage {
 
   startProgressTimer() {
     if (this.progressTimer) clearInterval(this.progressTimer);
+    if (this.prefs.privateMode) { this.progressTimer = null; return; }
     this.progressTimer = setInterval(() => {
       if (!this.video || this.video.paused || !this.ready) return;
       const t = Math.floor(this.video.currentTime || 0);
@@ -1816,9 +2249,15 @@ class PlayerPage {
     }, 5000);
   }
 
-  log(msg, detail) {
+  // 日志分级：1 错误 / 2 普通 / 3 调试；playerDebugMode 强制 3；playerLogLevel=0 关闭
+  log(msg, detail, level) {
+    const lvl = level == null ? 2 : Number(level);
+    const maxLevel = this.prefs && this.prefs.playerDebugMode
+      ? 3
+      : kpNum(this.prefs && this.prefs.playerLogLevel, 2);
+    if (!(lvl <= maxLevel)) return;
     const line = detail ? msg + " · " + detail : msg;
-    this.logs.push({ t: Date.now(), msg: line });
+    this.logs.push({ t: Date.now(), msg: line, level: lvl });
     if (this.logs.length > 200) this.logs.shift();
   }
 
@@ -1993,10 +2432,25 @@ class PlayerPage {
       if (this.pointer !== p || p.moved || p.mode) return;
       p.long = true;
       p.prevRate = this.video.playbackRate || 1;
-      try { this.video.playbackRate = 2.0; } catch (_) {}
-      this.showSpeedHud(2.0);
-      this.log("longpress", "2.0x");
+      const rate = this.longPressRate();
+      try { this.video.playbackRate = rate; } catch (_) {}
+      this.showSpeedHud(rate);
+      this.log("longpress", kpFormatSpeed(rate));
     }, 560);
+  }
+
+  longPressRate() {
+    return kpClamp(kpNum(this.prefs.longPressRate, 2.0), 1.25, 3.0);
+  }
+
+  releaseForwardKey() {
+    const f = this.forwardKey;
+    if (!f) return;
+    this.forwardKey = null;
+    if (f.repeated) {
+      try { this.video.playbackRate = f.prevRate; } catch (_) {}
+      this.hideHud();
+    }
   }
 
   endLongPress(p) {
@@ -2030,11 +2484,14 @@ class PlayerPage {
           p.startTime = this.video.currentTime || 0;
           p.target = p.startTime;
           this.showSeekHud(0, p.startTime, isFinite(this.video.duration) ? this.video.duration : 0);
-        } else {
+        } else if (this.prefs.brightnessVolumeGesture !== false) {
           p.mode = "adjust";
           p.side = (p.x0 - p.rect.left) < p.rect.width / 2 ? "brightness" : "volume";
           p.startVolume = this.video.volume;
           p.startBrightness = this.brightness == null ? 1 : this.brightness;
+        } else {
+          // 关闭滑动手势：忽略竖向触摸调节，本次手势不再响应
+          p.mode = "none";
         }
       }
     }
@@ -2114,19 +2571,56 @@ class PlayerPage {
     }, 260);
   }
 
+  // 滚轮调音量：deltaMode 归一化（行×33、页×330）→ 累积器阈值 100=1 步=5%
+  // Shift 细调 2%；单次事件最多 3 步；220ms 无事件归零；到 0/1 清空累积。
   onWheel(ev) {
     if (!this.ready) return;
-    if (ev.ctrlKey) return;
-    if (ev.target && ev.target.closest && ev.target.closest(".kp-panel,.kp-bottom,.kp-top")) return;
+    if (ev.ctrlKey) return; // Ctrl+滚轮留给浏览器缩放
+    const t = ev.target;
+    if (t && t.closest && t.closest(".kp-top,.kp-bottom,.kp-panel,.kp-backdrop,.kp-hud,.kp-loading,.kp-error,.sheet-mask,.menu")) return;
+    if (document.querySelector(".sheet-mask, .menu")) return;
     ev.preventDefault();
-    const delta = -ev.deltaY * 0.002;
-    if (!delta) return;
-    this.setVolume(this.video.volume + delta);
-    this.showAdjustHud("volume", this.video.volume);
-    this.showControls();
+    const res = kpWheelAccumulate(this.wheelAccum, ev.deltaY, ev.deltaMode, { maxSteps: KP_WHEEL_MAX_STEPS });
+    this.wheelAccum = res.accum;
+    clearTimeout(this.wheelResetTimer);
+    this.wheelResetTimer = setTimeout(() => {
+      this.wheelResetTimer = null;
+      this.wheelAccum = 0;
+    }, KP_WHEEL_RESET_MS);
+    if (!res.steps) return;
+    const fine = !!ev.shiftKey;
+    const wasMuted = !!this.video.muted;
+    const stepSize = fine ? KP_WHEEL_FINE_STEP : KP_WHEEL_STEP;
+    let next;
+    let eff;
+    if (wasMuted && res.steps > 0) {
+      // 静音时向上滚：解除静音；原音量为 0 则按步数从 0 起调，否则保留原音量（多步时继续加）
+      eff = 0;
+      const base = this.video.volume;
+      next = base > 0 ? base + (res.steps - 1) * stepSize : res.steps * stepSize;
+      next = Math.round(kpClamp(next, 0, 1) * 1000) / 1000;
+    } else {
+      eff = wasMuted ? 0 : this.video.volume;
+      next = kpWheelVolumeStep(eff, res.steps, fine);
+    }
+    const changed = Math.abs(next - eff) > 1e-6 || (wasMuted && res.steps > 0);
+    if (changed) {
+      this.setVolume(next, { silent: true });
+      this.showAdjustHud("volume", next);
+      this.showControls();
+    } else if (next <= 0 || next >= 1) {
+      // 已到边界：仍显示边界值（不改变音量）
+      this.showAdjustHud("volume", next);
+      this.showControls();
+    }
+    if (next <= 0 || next >= 1) {
+      this.wheelAccum = 0;
+      clearTimeout(this.wheelResetTimer);
+      this.wheelResetTimer = null;
+    }
   }
 
-  // ---------- 键盘快捷键（对齐官方默认键位） ----------
+  // ---------- 键盘快捷键（可配置 playerShortcuts，默认对齐官方） ----------
   isTypingTarget(t) {
     if (!t) return false;
     if (t.isContentEditable) return true;
@@ -2135,10 +2629,19 @@ class PlayerPage {
   }
 
   changeSpeed(dir) {
-    const idx = KP_PLAY_SPEEDS.indexOf(this.prefs.rate);
-    const next = kpClamp(idx < 0 ? 3 : idx + (dir > 0 ? 1 : -1), 0, KP_PLAY_SPEEDS.length - 1);
-    if (next === idx) { toast(dir > 0 ? "已达倍速上限" : "已达倍速下限"); return; }
-    this.setRate(KP_PLAY_SPEEDS[next]);
+    const cur = kpNum(this.prefs.rate, 1);
+    const speeds = KP_PLAY_SPEEDS;
+    let nextIdx = -1;
+    if (dir > 0) {
+      nextIdx = speeds.findIndex((s) => s > cur + 1e-6);
+      if (nextIdx < 0) { toast("已达倍速上限"); return; }
+    } else {
+      for (let i = speeds.length - 1; i >= 0; i--) {
+        if (speeds[i] < cur - 1e-6) { nextIdx = i; break; }
+      }
+      if (nextIdx < 0) { toast("已达倍速下限"); return; }
+    }
+    this.setRate(speeds[nextIdx]);
   }
 
   onKeyDown(ev) {
@@ -2147,100 +2650,118 @@ class PlayerPage {
     if (this.isTypingTarget(t)) return;
     if (t && t.closest && t.closest("button,a") && (ev.key === " " || ev.key === "Enter")) return;
     if (document.querySelector(".sheet-mask, .menu")) return;
-    if (ev.key === "Escape") {
+    const key = kpNormalizeShortcutKey(ev.key);
+    // Escape 规则保留：面板打开先关面板；全屏时退全屏；否则继续走可配置映射（默认 exitfullscreen 无操作）
+    if (key === "Escape") {
       if (this.panelOpen) { ev.preventDefault(); this.closePanel(); return; }
       if (this.isFullscreen()) { ev.preventDefault(); this.toggleFullscreen(); return; }
-      return;
     }
     if (!this.ready) return;
-    if (ev.repeat && !["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(ev.key)) return;
-    switch (ev.key) {
-      case " ":
-        ev.preventDefault();
+    const action = this.shortcutMap ? this.shortcutMap.get(key) : null;
+    if (!action) return;
+    if (ev.repeat && !["forward", "rewind", "volumeup", "volumedown"].includes(action)) return;
+    if (action === "forward") {
+      ev.preventDefault();
+      if (!ev.repeat) {
+        this.forwardKey = { key, prevRate: this.video.playbackRate || 1, repeated: false };
+        return;
+      }
+      if (!this.forwardKey || this.forwardKey.key !== key) {
+        this.forwardKey = { key, prevRate: this.video.playbackRate || 1, repeated: false };
+      }
+      if (!this.forwardKey.repeated) {
+        this.forwardKey.repeated = true;
+        const rate = this.longPressRate();
+        try { this.video.playbackRate = rate; } catch (_) {}
+        this.showSpeedHud(rate);
+        this.log("longpress", kpFormatSpeed(rate) + "（快捷键）");
+      }
+      return;
+    }
+    ev.preventDefault();
+    switch (action) {
+      case "playorpause":
         this.togglePlay();
         break;
-      case "ArrowLeft":
-        ev.preventDefault();
-        this.seekBy(-10, true);
+      case "rewind": {
+        const sec = kpNum(this.prefs.arrowKeySkipTime, 10);
+        if (sec > 0) this.seekBy(-sec, true);
         break;
-      case "ArrowRight":
-        ev.preventDefault();
-        if (ev.repeat) {
-          if (!this.rightKey) this.rightKey = { prevRate: this.video.playbackRate || 1, repeated: false };
-          if (!this.rightKey.repeated) {
-            this.rightKey.repeated = true;
-            try { this.video.playbackRate = 2.0; } catch (_) {}
-            this.showSpeedHud(2.0);
-          }
-        } else if (!this.rightKey) {
-          this.rightKey = { prevRate: this.video.playbackRate || 1, repeated: false };
-        }
+      }
+      case "skip":
+        this.skipForward();
         break;
-      case "ArrowUp":
-        ev.preventDefault();
+      case "next":
+        this.nextEpisode();
+        break;
+      case "prev":
+        this.prevEpisode();
+        break;
+      case "volumeup":
         this.setVolume(this.video.volume + 0.1);
         this.showAdjustHud("volume", this.video.volume);
         this.showControls();
         break;
-      case "ArrowDown":
-        ev.preventDefault();
+      case "volumedown":
         this.setVolume(this.video.volume - 0.1);
         this.showAdjustHud("volume", this.video.volume);
         this.showControls();
         break;
-      case "m": case "M":
-        ev.preventDefault();
+      case "togglemute":
         this.toggleMute();
         break;
-      case "f": case "F":
-        ev.preventDefault();
+      case "fullscreen":
         this.toggleFullscreen();
         break;
-      case "d": case "D":
-        ev.preventDefault();
-        this.toggleDanmaku();
+      case "exitfullscreen":
+        if (this.panelOpen) this.closePanel();
+        else if (this.isFullscreen()) this.toggleFullscreen();
         break;
-      case "n": case "N":
-        ev.preventDefault();
-        this.nextEpisode();
-        break;
-      case "p": case "P":
-        ev.preventDefault();
-        this.prevEpisode();
-        break;
-      case "s": case "S":
-        ev.preventDefault();
+      case "screenshot":
         this.captureScreenshot();
         break;
-      case "k": case "K":
-        ev.preventDefault();
-        this.skipForward();
+      case "toggledanmaku":
+        this.toggleDanmaku();
         break;
-      case "1": ev.preventDefault(); this.setRate(1.0); break;
-      case "2": ev.preventDefault(); this.setRate(2.0); break;
-      case "3": ev.preventDefault(); this.setRate(3.0); break;
-      case "x": case "X": ev.preventDefault(); this.changeSpeed(1); break;
-      case "z": case "Z": ev.preventDefault(); this.changeSpeed(-1); break;
-      default: break;
+      case "speed1":
+        this.setRate(1.0);
+        break;
+      case "speed2":
+        this.setRate(2.0);
+        break;
+      case "speed3":
+        this.setRate(3.0);
+        break;
+      case "speedup":
+        this.changeSpeed(1);
+        break;
+      case "speeddown":
+        this.changeSpeed(-1);
+        break;
+      default:
+        break;
     }
   }
 
   onKeyUp(ev) {
-    if (ev.key !== "ArrowRight") return;
-    const r = this.rightKey;
-    this.rightKey = null;
-    if (!r) return;
-    if (this.isTypingTarget(ev.target) || document.querySelector(".sheet-mask, .menu")) return;
-    if (r.repeated) {
-      try { this.video.playbackRate = r.prevRate; } catch (_) {}
+    const f = this.forwardKey;
+    if (!f) return;
+    if (kpNormalizeShortcutKey(ev.key) !== f.key) return;
+    this.forwardKey = null;
+    if (f.repeated) {
+      try { this.video.playbackRate = f.prevRate; } catch (_) {}
       this.hideHud();
-    } else if (this.ready) {
-      this.seekBy(10, true);
+      return;
     }
+    if (!this.ready || this.isTypingTarget(ev.target) || document.querySelector(".sheet-mask, .menu")) return;
+    const sec = kpNum(this.prefs.arrowKeySkipTime, 10);
+    if (sec > 0) this.seekBy(sec, true);
   }
 
   // ---------- 弹幕 ----------
   updateDanmakuUI() {
+    // 便于自动化测试/调试读取当前弹幕源（手动固定时含「（手动固定）」）
+    if (this.root && this.root.dataset) this.root.dataset.danmakuSource = this.danmakuSourceLabel || "";
     if (!this.danmakuToggle) return;
     const cfg = this.danmaku ? this.danmaku.config : { enabled: true };
     const loading = this.danmakuLoading;
@@ -2287,14 +2808,111 @@ class PlayerPage {
     this.log("danmaku", "on");
   }
 
+  // ---------- 手动弹幕源记忆 ----------
+  getManualSource() {
+    if (!this.manualSources || !this.manualSourceKey) return null;
+    return kpSanitizeManualMapping(this.manualSources[this.manualSourceKey]);
+  }
+
+  saveManualSource(mapping) {
+    const clean = kpSanitizeManualMapping(mapping);
+    if (!clean || !this.manualSourceKey) return null;
+    this.manualSources = kpPutManualSource(this.manualSources, this.manualSourceKey, clean, KP_MANUAL_SOURCES_MAX);
+    kpSaveManualSources(this.manualSources);
+    return clean;
+  }
+
+  clearManualSource() {
+    const out = Object.assign({}, this.manualSources || {});
+    delete out[this.manualSourceKey];
+    this.manualSources = out;
+    kpSaveManualSources(this.manualSources);
+  }
+
+  // 手动选择弹幕源：立即更新映射并加载（toast），后续切集按相对集数映射静默加载
+  async pickManualDanmakuSource(pick) {
+    if (!pick || pick.episodeId == null || pick.episodeId === "") return;
+    let episodes = Array.isArray(pick.episodes)
+      ? pick.episodes.map((e) => ({
+          episodeId: e && e.episodeId != null ? e.episodeId : "",
+          episodeTitle: e && e.episodeTitle != null ? String(e.episodeTitle) : "",
+        })).filter((e) => e.episodeId !== "" && e.episodeId != null)
+      : [];
+    let idx = episodes.findIndex((e) => String(e.episodeId) === String(pick.episodeId)) + 1;
+    if (idx < 1) {
+      // 传入分集列表异常/缺失：退化为单集映射，至少保证当前集可用
+      episodes = [{ episodeId: pick.episodeId, episodeTitle: pick.episodeTitle || "" }];
+      idx = 1;
+    }
+    const clean = this.saveManualSource({
+      animeId: pick.animeId != null ? pick.animeId : null,
+      animeTitle: pick.animeTitle || "",
+      episodes,
+      baseEpisode: this.episode,
+      baseIndex: idx,
+      updatedAt: Date.now(),
+    });
+    const ep = (clean && clean.episodes[idx - 1]) || { episodeId: pick.episodeId, episodeTitle: pick.episodeTitle || "" };
+    this.log("danmaku", "手动固定 第 " + this.episode + " 集 → 弹幕分集 " + idx + " / " + episodes.length);
+    await this.loadDanmakuByEpisodeId(ep.episodeId, (clean && clean.animeTitle) || pick.animeTitle || "", ep.episodeTitle || pick.episodeTitle || "", { manual: true, toast: true });
+  }
+
+  // 清除手动映射并重新自动匹配
+  async clearManualDanmakuSource() {
+    this.clearManualSource();
+    this.danmakuSourceLabel = "";
+    toast("已恢复自动匹配弹幕源");
+    this.log("danmaku", "恢复自动匹配");
+    await this.loadDanmaku();
+  }
+
+  // 当前集弹幕加载：优先手动映射（相对集数），越界/无映射回退自动匹配。
+  // 使用独立 danmakuSeq 防竞态（切集/手动选择/销毁时旧请求自动作废）。
   async loadDanmaku(seq) {
     if (!this.danmaku) return;
+    const dseq = ++this.danmakuSeq;
+    const sw = this.switchSeq;
     this.danmakuLoading = true;
     this.danmakuError = false;
     this.updateDanmakuUI();
+    const isStale = () => this.destroyed || dseq !== this.danmakuSeq || sw !== this.switchSeq;
+
+    const manual = this.getManualSource();
+    if (manual) {
+      const target = kpManualTargetEpisode(manual, this.episode);
+      if (target && target.episode) {
+        const label = kpManualEpisodeLabel(manual, target.target);
+        this.danmakuSourceLabel = label + "（手动固定）";
+        this.log("danmaku", "手动固定 第 " + this.episode + " 集 → 弹幕分集 " + target.target + " / " + manual.episodes.length);
+        try {
+          const data = await fetchJson("/api/danmaku/episode?episodeId=" + encodeURIComponent(target.episode.episodeId));
+          if (isStale()) return;
+          this.danmaku.load(data.items || []);
+          this.danmakuError = false;
+          this.log("danmaku", "手动固定 " + this.danmaku.count + " 条");
+        } catch (e) {
+          if (isStale()) return;
+          this.danmakuError = true;
+          this.danmaku.load([]);
+          this.danmakuSourceLabel = "加载失败";
+          this.log("danmaku error", "手动固定加载失败：" + ((e && e.message) || ""), 1);
+          toast("弹幕加载失败，可手动检索");
+        } finally {
+          if (!this.destroyed && dseq === this.danmakuSeq && sw === this.switchSeq) {
+            this.danmakuLoading = false;
+            this.updateDanmakuUI();
+          }
+        }
+        return;
+      }
+      // 越界：回退自动匹配，但保留手动映射（回到映射范围内集数时自动恢复）
+      this.log("danmaku", "手动映射越界（第 " + this.episode + " 集 → 目标分集 " + (target ? target.target : "?") + " / 共 " + manual.episodes.length + " 话），回退自动匹配");
+    }
+
     if (!this.bid) {
+      if (isStale()) return;
       this.danmakuLoading = false;
-      this.danmakuSourceLabel = "";
+      this.danmakuSourceLabel = manual ? "自动匹配（手动映射越界）" : "";
       this.danmaku.load([]);
       this.updateDanmakuUI();
       return;
@@ -2302,57 +2920,78 @@ class PlayerPage {
     try {
       const epNum = this.episodeNumber();
       const data = await fetchJson("/api/danmaku?bangumiId=" + encodeURIComponent(this.bid) + "&episode=" + encodeURIComponent(epNum));
-      if (this.destroyed || (seq != null && seq !== this.switchSeq)) return;
+      if (isStale()) return;
       this.danmaku.load(data.items || []);
-      this.danmakuSourceLabel = "自动匹配";
+      this.danmakuSourceLabel = manual ? "自动匹配（手动映射越界）" : "自动匹配";
+      this.danmakuError = false;
       this.log("danmaku", "自动匹配 " + this.danmaku.count + " 条");
     } catch (e) {
-      if (this.destroyed || (seq != null && seq !== this.switchSeq)) return;
+      if (isStale()) return;
       this.danmakuError = true;
       this.danmaku.load([]);
       this.danmakuSourceLabel = "加载失败";
-      this.log("danmaku error", (e && e.message) || "");
+      this.log("danmaku error", (e && e.message) || "", 1);
       toast("弹幕加载失败，可手动检索");
     } finally {
-      if (!this.destroyed && (seq == null || seq === this.switchSeq)) {
+      if (!this.destroyed && dseq === this.danmakuSeq && sw === this.switchSeq) {
         this.danmakuLoading = false;
         this.updateDanmakuUI();
       }
     }
   }
 
-  async loadDanmakuByEpisodeId(episodeId, animeTitle, episodeTitle) {
+  // 按弹幕分集 episodeId 加载。opts: { manual, toast, silent }
+  // 手动选择时 toast「已切换弹幕源，共 N 条」；silent 用于切集静默加载。
+  async loadDanmakuByEpisodeId(episodeId, animeTitle, episodeTitle, opts) {
+    opts = opts || {};
     if (!this.danmaku) return;
-    const seq = this.switchSeq;
+    const dseq = ++this.danmakuSeq;
+    const sw = this.switchSeq;
     this.danmakuLoading = true;
+    this.danmakuError = false;
     this.updateDanmakuUI();
+    const isStale = () => this.destroyed || dseq !== this.danmakuSeq || sw !== this.switchSeq;
+    const quiet = opts.silent === true || opts.toast === false;
+    const suffix = opts.manual === false ? "" : "（手动固定）";
+    const label = ([animeTitle, episodeTitle].filter(Boolean).join(" · ") || "手动弹幕源") + suffix;
+    this.danmakuSourceLabel = label;
     try {
       const data = await fetchJson("/api/danmaku/episode?episodeId=" + encodeURIComponent(episodeId));
-      if (this.destroyed || seq !== this.switchSeq) return;
+      if (isStale()) return;
       this.danmaku.load(data.items || []);
-      this.danmakuSourceLabel = (animeTitle || "") + (episodeTitle ? " · " + episodeTitle : "");
       this.danmakuError = false;
+      this.danmakuSourceLabel = label;
       this.log("danmaku", "手动源 " + this.danmaku.count + " 条");
-      toast("已切换弹幕源，共 " + this.danmaku.count + " 条");
+      if (!quiet) toast("已切换弹幕源，共 " + this.danmaku.count + " 条");
     } catch (e) {
-      if (this.destroyed || seq !== this.switchSeq) return;
+      if (isStale()) return;
       this.danmakuError = true;
       this.danmaku.load([]);
-      toast("弹幕加载失败：" + ((e && e.message) || "请稍后重试"));
+      this.danmakuSourceLabel = "加载失败";
+      this.log("danmaku error", (e && e.message) || "", 1);
+      if (!quiet) toast("弹幕加载失败：" + ((e && e.message) || "请稍后重试"));
     } finally {
-      if (!this.destroyed && seq === this.switchSeq) {
+      if (!this.destroyed && dseq === this.danmakuSeq && sw === this.switchSeq) {
         this.danmakuLoading = false;
         this.updateDanmakuUI();
       }
     }
   }
 
-  openDanmakuSource() {
+  openDanmakuSource(after) {
     this.showControls(false);
     openDanmakuSourceSheet({
       keyword: this.seriesTitle,
+      manual: this.getManualSource(),
       onPick: (pick) => {
-        this.loadDanmakuByEpisodeId(pick.episodeId, pick.animeTitle, pick.episodeTitle);
+        this.pickManualDanmakuSource(pick)
+          .then(() => { if (typeof after === "function") after(); })
+          .catch(() => {});
+      },
+      onAuto: () => {
+        this.clearManualDanmakuSource()
+          .then(() => { if (typeof after === "function") after(); })
+          .catch(() => {});
       },
     });
   }
@@ -2668,7 +3307,7 @@ class PlayerPage {
       this.comments.error = (e && e.message) || "评论获取失败";
       this.comments.failedKey = key;
       this.comments.loadedKey = this.comments.loadedKey || "";
-      this.log("comments error", (e && e.message) || "");
+      this.log("comments error", (e && e.message) || "", 1);
     }
     if (this.tab === "comments") this.renderPanel();
   }
@@ -2883,15 +3522,14 @@ class PlayerPage {
 
   openSkipDialog() {
     this.sheet({ title: "跳过秒数", desc: "快进按钮每次跳过的秒数", compact: true }, (body, close) => {
-      const input = el("input", { class: "text-field", type: "number", min: "1", max: "600", step: "1", value: String(this.prefs.skip), inputmode: "numeric" });
-      const hint = el("div", { class: "field-hint", style: "color:var(--on-surface-variant)" }, "范围 1–600 秒");
+      const input = el("input", { class: "text-field", type: "number", min: "10", max: "300", step: "1", value: String(this.prefs.skip), inputmode: "numeric" });
+      const hint = el("div", { class: "field-hint", style: "color:var(--on-surface-variant)" }, "范围 10–300 秒");
       const submit = () => {
         const n = parseInt(input.value, 10);
-        if (!n || n < 1 || n > 600) { hint.textContent = "请输入 1–600 之间的秒数"; hint.style.color = "var(--error)"; return; }
+        if (!n || n < 10 || n > 300) { hint.textContent = "请输入 10–300 之间的秒数"; hint.style.color = "var(--error)"; return; }
         this.prefs.skip = n;
         kpSavePrefs(this.prefs);
-        this.forwardBtn.title = "快进 " + n + " 秒，长按修改时间";
-        this.forwardBtn.setAttribute("aria-label", this.forwardBtn.title);
+        this.updateSkipUI();
         close();
         toast("快进按钮已改为 " + n + " 秒");
       };
@@ -3120,6 +3758,11 @@ class PlayerPage {
             onInput: (v) => apply({ fontSize: v }),
           }),
           sliderTile({
+            label: "字体字重", min: 1, max: 9, step: 1, value: c.fontWeight,
+            format: (v) => String(Math.round(Number(v)) * 100),
+            onInput: (v) => apply({ fontWeight: v }),
+          }),
+          sliderTile({
             label: "不透明度", min: 10, max: 100, step: 5, value: Math.round(c.opacity * 100),
             format: (v) => v + "%",
             onInput: (v) => apply({ opacity: v / 100 }),
@@ -3144,6 +3787,12 @@ class PlayerPage {
             chip("底部", c.showBottom, () => { apply({ showBottom: !cfg().showBottom }); renderAppearance(); }),
           ),
           switchRow("描边", "为弹幕添加黑色描边", c.border, (v) => { apply({ border: v }); }),
+          sliderTile({
+            label: "描边粗细", min: 0.5, max: 4, step: 0.5, value: c.borderSize,
+            format: (v) => Number(v).toFixed(1),
+            onInput: (v) => apply({ borderSize: v }),
+          }),
+          switchRow("彩色弹幕", "关闭后，非本地回显的弹幕统一显示白色", c.color, (v) => { apply({ color: v }); }),
         );
         content.append(types);
       };
@@ -3152,6 +3801,12 @@ class PlayerPage {
         content.innerHTML = "";
         const c = cfg();
         const group = el("div", { class: "kp-settings-group" });
+        const timeRow = el("button", { class: "kp-setting-row sl is-clickable", type: "button", "data-testid": "kp-time-calibration-row" },
+          el("div", { class: "kp-setting-text" },
+            el("div", { class: "kp-setting-title" }, "弹幕时间校准"),
+            el("div", { class: "kp-setting-desc" }, kpFormatTimeOffset(c.timeOffset))),
+          el("span", { class: "kp-setting-chev", html: ICONS.chevron_right || "" }));
+        timeRow.addEventListener("click", () => this.openTimeCalibration(() => { if (this.danmaku) renderPlayback(); }));
         group.append(
           sliderTile({
             label: "停留时间", min: 2, max: 16, step: 1, value: c.duration,
@@ -3160,11 +3815,7 @@ class PlayerPage {
           }),
           switchRow("跟随视频倍速", "倍速播放时弹幕同步加快", c.followSpeed, (v) => { apply({ followSpeed: v }); }),
           switchRow("编辑弹幕时暂停", "聚焦弹幕输入框时暂停播放，输入完成后恢复", this.prefs.pauseOnDanmakuEdit, (v) => { this.prefs.pauseOnDanmakuEdit = v; kpSavePrefs(this.prefs); }),
-          sliderTile({
-            label: "时间校准", min: -10, max: 10, step: 0.5, value: c.timeOffset,
-            format: (v) => (v > 0 ? "+" : "") + Number(v).toFixed(1) + " 秒",
-            onInput: (v) => apply({ timeOffset: v }),
-          }),
+          timeRow,
         );
         const shieldDesc = el("div", { class: "kp-setting-desc" }, (c.shield || []).length ? "已设置 " + c.shield.length + " 条规则" : "关键词与正则表达式");
         const shieldRow = el("button", { class: "kp-setting-row sl is-clickable", type: "button" },
@@ -3179,15 +3830,78 @@ class PlayerPage {
             el("div", { class: "kp-setting-title" }, "弹幕源"),
             sourceDesc),
           el("span", { class: "kp-setting-chev", html: ICONS.chevron_right || "" }));
-        sourceRow.addEventListener("click", () => this.openDanmakuSource());
+        sourceRow.addEventListener("click", () => this.openDanmakuSource(() => { if (this.danmaku) renderPlayback(); }));
         content.append(group, el("div", { class: "kp-settings-group" }, shieldRow, sourceRow),
-          el("div", { class: "kp-note-text" }, "Web 版暂不支持 chConvert 与弹幕来源过滤；发送弹幕为本地回显。"));
+          el("div", { class: "kp-note-text" }, "简繁转换（chConvert）已支持，请前往「设置中心 → 弹幕设置」调整；更多样式、屏蔽规则与播放偏好也可在设置中心统一管理。"),
+          el("div", { class: "kp-note-text" }, "Web 版暂不支持弹幕来源过滤、海量弹幕与去重；发送弹幕为本地回显。"));
       };
 
       function render() {
         if (tab === "playback") renderPlayback(); else renderAppearance();
       }
       render();
+    });
+  }
+
+  // 播放页弹幕时间校准 sheet：整数秒 -180..180，正值=延后，负值=提前；修改立即 setConfig 并保存
+  openTimeCalibration(onChanged) {
+    this.sheet({ title: "弹幕时间校准", desc: "弹幕出现太早就延后，太晚就提前。", compact: true }, (body, close, ctl) => {
+      if (ctl && ctl.sheet && ctl.sheet.dataset) ctl.sheet.dataset.testid = "kp-time-calibration-sheet";
+      const cur = () => kpClampTimeOffset(this.danmaku ? this.danmaku.config.timeOffset : 0);
+      const status = el("div", { style: "font-size:22px;font-weight:700;line-height:1.3;color:var(--primary)", "data-testid": "kp-time-calibration-status", "data-offset": String(cur()) }, kpFormatTimeOffset(cur()));
+      const statusSub = el("div", { class: "kp-note-text", style: "margin-top:6px" }, "正值延后 · 负值提前 · 范围 ±3 分钟");
+      const card = el("div", { class: "kp-note-card", style: "text-align:center;margin-bottom:12px" }, status, statusSub);
+
+      const minusBtn = button("−1 秒", { variant: "tonal", onclick: () => apply(cur() - 1) });
+      minusBtn.dataset.offsetDelta = "-1";
+      minusBtn.setAttribute("aria-label", "提前 1 秒");
+      const plusBtn = button("+1 秒", { variant: "tonal", onclick: () => apply(cur() + 1) });
+      plusBtn.dataset.offsetDelta = "1";
+      plusBtn.setAttribute("aria-label", "延后 1 秒");
+      minusBtn.style.flex = "1";
+      plusBtn.style.flex = "1";
+      const stepRow = el("div", { style: "display:flex;gap:12px;margin-bottom:8px" }, minusBtn, plusBtn);
+
+      const rangeValue = el("span", { class: "slider-value" }, kpFormatTimeOffset(cur()));
+      const rangeInput = el("input", { type: "range", min: String(KP_TIME_OFFSET_MIN), max: String(KP_TIME_OFFSET_MAX), step: "10", "aria-label": "弹幕时间校准", "data-testid": "kp-time-calibration-range" });
+      rangeInput.value = String(cur());
+      rangeInput.addEventListener("input", () => { apply(parseInt(rangeInput.value, 10)); });
+      const rangeTile = el("div", { class: "slider-tile" },
+        el("div", { class: "slider-head" }, el("span", { class: "slider-label" }, "时间校准"), rangeValue),
+        rangeInput);
+
+      const earlyBtn = button("提前 3 分钟", { variant: "text", small: true, onclick: () => apply(KP_TIME_OFFSET_MIN) });
+      earlyBtn.dataset.offsetValue = String(KP_TIME_OFFSET_MIN);
+      const resetBtn = button("恢复同步", { variant: "tonal", small: true, icon: "sync", onclick: () => apply(0) });
+      resetBtn.dataset.offsetValue = "0";
+      const lateBtn = button("延后 3 分钟", { variant: "text", small: true, onclick: () => apply(KP_TIME_OFFSET_MAX) });
+      lateBtn.dataset.offsetValue = String(KP_TIME_OFFSET_MAX);
+      const endRow = el("div", { class: "sheet-actions", style: "border:none;padding:12px 0 0;justify-content:space-between;gap:8px;flex-wrap:wrap" }, earlyBtn, resetBtn, lateBtn);
+
+      const note = el("div", { class: "kp-note-text", style: "margin-top:14px" }, "弹幕整体偏早/偏晚时先校准；不同片源剪辑、OP/ED 或广告过滤会改变视频时间轴，可能产生固定偏移；自动匹配错误可切换弹幕源。");
+
+      const syncUI = () => {
+        const v = cur();
+        status.textContent = kpFormatTimeOffset(v);
+        status.dataset.offset = String(v);
+        rangeValue.textContent = kpFormatTimeOffset(v);
+        if (String(rangeInput.value) !== String(v)) rangeInput.value = String(v);
+        const pct = ((v - KP_TIME_OFFSET_MIN) / (KP_TIME_OFFSET_MAX - KP_TIME_OFFSET_MIN)) * 100;
+        rangeInput.style.setProperty("--pct", pct + "%");
+        minusBtn.disabled = v <= KP_TIME_OFFSET_MIN;
+        plusBtn.disabled = v >= KP_TIME_OFFSET_MAX;
+        resetBtn.disabled = v === 0;
+        earlyBtn.disabled = v <= KP_TIME_OFFSET_MIN;
+        lateBtn.disabled = v >= KP_TIME_OFFSET_MAX;
+      };
+      const apply = (v) => {
+        const next = kpClampTimeOffset(v);
+        if (this.danmaku) this.danmaku.setConfig({ timeOffset: next });
+        syncUI();
+        if (typeof onChanged === "function") onChanged();
+      };
+      syncUI();
+      body.append(card, stepRow, rangeTile, endRow, note);
     });
   }
 
@@ -3215,11 +3929,16 @@ class PlayerPage {
     if (this.destroyed) return;
     this.destroyed = true;
     this.switchSeq++;
+    this.danmakuSeq = (this.danmakuSeq || 0) + 1; // 作废在途弹幕请求
+    this.danmakuLoading = false;
+    this.forwardKey = null;
     try { this.reportProgress(true); } catch (_) {}
     this.clearHideTimer();
     if (this.tapTimer) { clearTimeout(this.tapTimer); this.tapTimer = null; }
     if (this.hudTimer) { clearTimeout(this.hudTimer); this.hudTimer = null; }
     if (this.shotTimer) { clearTimeout(this.shotTimer); this.shotTimer = null; }
+    if (this.wheelResetTimer) { clearTimeout(this.wheelResetTimer); this.wheelResetTimer = null; }
+    this.wheelAccum = 0;
     if (this.pointer && this.pointer.longTimer) clearTimeout(this.pointer.longTimer);
     this.stopTicker();
     if (this.progressTimer) { clearInterval(this.progressTimer); this.progressTimer = null; }
@@ -3237,6 +3956,10 @@ class PlayerPage {
     try { if (this.danmaku) this.danmaku.dispose(); } catch (_) {}
     try { kpDisposeVideo(this.video); } catch (_) {}
     try { if (this.root && this.root.parentNode) this.root.remove(); } catch (_) {}
+    const noAnimStyle = document.getElementById("kp-no-anim-style");
+    if (noAnimStyle && noAnimStyle.dataset && noAnimStyle.dataset.kpOwned === "1") {
+      try { noAnimStyle.remove(); } catch (_) {}
+    }
     document.title = "Kazumi";
   }
 
@@ -3300,7 +4023,7 @@ function pushDanmakuSearchHistory(kw) {
   arr.unshift(kw);
   try { localStorage.setItem("danmakuSearchHistory", JSON.stringify(arr.slice(0, 5))); } catch (_) {}
 }
-// opts: { keyword, onPick({ episodeId, animeTitle, episodeTitle }) }
+// opts: { keyword, manual, onPick({ episodeId, episodeTitle, animeTitle, animeId, episodeIndex, episodes }), onAuto() }
 function openDanmakuSourceSheet(opts) {
   let step = 0;           // 0 搜索 1 番剧 2 分集
   let keyword = opts.keyword || "";
@@ -3316,6 +4039,22 @@ function openDanmakuSourceSheet(opts) {
     const progress = el("div", { class: "step-bar" }, el("span", {}), el("span", {}), el("span", {}));
     const content = el("div", {});
     body.append(progress, content);
+
+    // 有手动映射时，在 step 0 顶部显示当前映射 + 「自动匹配」入口
+    function buildAutoMatchEntry() {
+      if (!opts.manual || typeof opts.onAuto !== "function") return null;
+      const list = el("div", { class: "kp-option-list" });
+      const row = el("button", { class: "kp-option-row sl", type: "button" });
+      row.append(
+        el("span", { class: "kp-option-badge", html: ICONS.auto_awesome || ICONS.sync || "" }),
+        el("span", { class: "kp-option-body" },
+          el("span", { class: "kp-option-title" }, "恢复自动匹配"),
+          el("span", { class: "kp-option-sub" }, "当前手动固定：" + kpManualSummary(opts.manual))),
+        el("span", { class: "kp-option-check", html: ICONS.chevron_right || "" }));
+      row.addEventListener("click", () => { close(); opts.onAuto(); });
+      list.append(row);
+      return el("div", { style: "margin-bottom:12px" }, list);
+    }
 
     function setHeader() {
       ctl.setTitle(["选择弹幕源", "选择番剧", "选择分集"][step]);
@@ -3363,6 +4102,8 @@ function openDanmakuSourceSheet(opts) {
     }
 
     function renderSearch() {
+      const autoEntry = buildAutoMatchEntry();
+      if (autoEntry) content.append(autoEntry);
       const input = el("input", { class: "text-field", type: "search", placeholder: "番剧名称", autocomplete: "off" });
       input.value = keyword;
       const submit = () => { const v = input.value.trim(); if (v) doSearch(v); };
@@ -3401,6 +4142,19 @@ function openDanmakuSourceSheet(opts) {
       const total = episodes.length;
       const listNode = el("div", {});
       const countNode = el("div", { class: "t-label-large c-variant", style: "padding:12px 4px 4px" });
+      const pickEpisode = (n) => {
+        const e = episodes[n - 1];
+        if (!e) return;
+        close();
+        opts.onPick({
+          episodeId: e.episodeId,
+          episodeTitle: e.episodeTitle || "",
+          animeTitle: anime ? anime.animeTitle : "",
+          animeId: anime ? anime.animeId : null,
+          episodeIndex: n,
+          episodes: episodes.map((x) => ({ episodeId: x.episodeId, episodeTitle: x.episodeTitle || "" })),
+        });
+      };
       const rows = () => {
         let list = episodes.map((e, i) => ({ e, n: i + 1 }));
         if (range) list = list.filter((x) => x.n >= range[0] && x.n <= range[1]);
@@ -3414,7 +4168,7 @@ function openDanmakuSourceSheet(opts) {
         if (!list.length) { listNode.append(emptyState({ icon: "search_off", title: "没有匹配的分集", compact: true })); return; }
         listNode.append(splitList(list.map(({ e, n }) => splitRow(
           el("div", { class: "ep-row dm-ep-row" }, el("div", { class: "body" }, el("div", { class: "name" }, e.episodeTitle || ("第 " + n + " 话"))), iconSvg("chevron_right")),
-          { onclick: () => { close(); opts.onPick({ episodeId: e.episodeId, animeTitle: anime.animeTitle, episodeTitle: e.episodeTitle }); } })), { tight: true, r20: true }));
+          { onclick: () => pickEpisode(n) })), { tight: true, r20: true }));
       };
       if (total > 25) {
         const f = el("input", { class: "text-field", type: "search", placeholder: "标题或集号", autocomplete: "off" });
@@ -3426,9 +4180,7 @@ function openDanmakuSourceSheet(opts) {
             if (ev.key !== "Enter") return;
             const n = parseInt(jump.value, 10);
             if (!n || n < 1 || n > total) { toast("集号范围：1–" + total); return; }
-            close();
-            const e = episodes[n - 1];
-            opts.onPick({ episodeId: e.episodeId, animeTitle: anime.animeTitle, episodeTitle: e.episodeTitle });
+            pickEpisode(n);
           });
           toolbar.append(jump);
           const chips = el("div", { class: "chips", style: "margin-top:8px" });

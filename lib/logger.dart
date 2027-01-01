@@ -21,6 +21,12 @@ void _append(String line) {
   logLines.value = List.unmodifiable(_buffer);
 }
 
+/// 清空内存日志缓冲（供 `DELETE /api/logs` 使用）；不触碰磁盘日志文件。
+void clearLogBuffer() {
+  _buffer.clear();
+  logLines.value = const <String>[];
+}
+
 String _now() {
   final t = DateTime.now();
   String pad(int v) => v.toString().padLeft(2, '0');

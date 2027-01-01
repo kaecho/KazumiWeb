@@ -6,7 +6,7 @@
 
 <img src="https://img.shields.io/badge/Flutter-03A9F4?style=for-the-badge&logo=flutter&logoColor=white"></img>
 <img src="https://img.shields.io/badge/Dart-00B4AB?style=for-the-badge&logo=Dart&logoColor=white"></img>
-<a href="https://github.com/0Chencc/KazumiWeb/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/0Chencc/KazumiWeb/ci.yml?branch=main&style=for-the-badge&label=CI"></img></a>
+<a href="https://github.com/kaecho/KazumiWeb/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/kaecho/KazumiWeb/ci.yml?branch=main&style=for-the-badge&label=CI"></img></a>
 
 <p>把 <a href="https://github.com/Predidit/Kazumi">Kazumi</a> 搬进浏览器。在电脑上运行本程序，同一局域网内的手机、平板打开浏览器即可完成番剧浏览、检索、选源与播放。兼容 <a href="https://github.com/Predidit/KazumiRules">KazumiRules</a> 规则生态。绝赞开发中 (～￣▽￣)～</p>
 </div>
@@ -71,14 +71,14 @@ KazumiWeb 换了一条路：让电脑来跑规则引擎和视频解析，iPhone 
 
 ## 下载
 
-通过本页面 [Releases](https://github.com/0Chencc/KazumiWeb/releases) 选项卡下载对应平台的压缩包：
+通过本页面 [Releases](https://github.com/kaecho/KazumiWeb/releases) 选项卡下载对应平台的压缩包：
 
 | 平台 | 文件 |
 | --- | --- |
 | Windows | `KazumiWeb-<版本>-windows-x64.zip` |
 | macOS（Intel / Apple Silicon 通用） | `KazumiWeb-<版本>-macos-universal.zip` |
 | Linux | `KazumiWeb-<版本>-linux-x64.tar.gz` / `KazumiWeb-<版本>-linux-arm64.tar.gz` |
-| Docker | `ghcr.io/0chencc/kazumiweb`，见 [无头模式与 Docker](#无头模式与-docker) |
+| Docker | `ghcr.io/kaecho/kazumiweb`，见 [无头模式与 Docker](#无头模式与-docker) |
 
 macOS 版未经 Apple 公证，首次打开会被系统拦截：在「系统设置 → 隐私与安全性」底部点击「仍要打开」，或执行 `xattr -dr com.apple.quarantine kazumi_web.app`。
 
@@ -115,7 +115,7 @@ KAZUMI_WEB_HEADLESS=1 KAZUMI_WEB_PORT=8333 ./kazumi_web
 Docker（Linux 容器，xvfb 虚拟显示承载 Flutter 与 webkitgtk WebView）：
 
 ```sh
-docker run -d --network host -v kazumi-data:/data ghcr.io/0chencc/kazumiweb:latest
+docker run -d --network host -v kazumi-data:/data ghcr.io/kaecho/kazumiweb:latest
 
 # 或从源码构建
 docker compose up -d          # 或 docker build -t kazumi-web .
