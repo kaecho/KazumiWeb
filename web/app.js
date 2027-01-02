@@ -598,7 +598,7 @@ function button(label, opts) {
 function appBar(opts) {
   opts = opts || {};
   const bar = el("div", {
-    class: "app-bar" + (opts.compact ? " is-compact" : "") + (opts.large ? " is-large" : "") + (opts.back ? " has-back" : ""),
+    class: "app-bar" + (opts.compact ? " is-compact" : "") + (opts.large ? " is-large" : "") + (opts.back ? " has-back" : "") + (opts.cls ? " " + opts.cls : ""),
   });
   if (opts.back) {
     bar.append(iconBtn("arrow_back", {
@@ -2963,7 +2963,7 @@ function buildEpisodeCommentRow(c) {
 function localDateKey(d) {
   return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
 }
-function renderWeeklyActivity(node, items) {
+function renderWeeklyActivity(node, items, loading) {
   if (!node) return;
   node.innerHTML = "";
   const now = new Date();
@@ -2974,32 +2974,45 @@ function renderWeeklyActivity(node, items) {
   }
   const byKey = new Map(days.map((d) => [d.key, d]));
   const lastPlayed = new Map();
-  for (const h of items || []) {
-    for (const [ep, progress] of Object.entries(h.progresses || {})) {
-      if (!progress || typeof progress !== "object") continue;
-      const ts = Number(progress.updatedAt || progress.updatedAtMs || 0);
-      if (!Number.isFinite(ts) || ts <= 0) continue;
-      const id = h.bangumiId + ":" + ep;
-      lastPlayed.set(id, Math.max(lastPlayed.get(id) || 0, ts));
+  if (!loading) {
+    for (const h of items || []) {
+      for (const [ep, progress] of Object.entries(h.progresses || {})) {
+        if (!progress || typeof progress !== "object") continue;
+        const ts = Number(progress.updatedAt || progress.updatedAtMs || 0);
+        if (!Number.isFinite(ts) || ts <= 0) continue;
+        const id = h.bangumiId + ":" + ep;
+        lastPlayed.set(id, Math.max(lastPlayed.get(id) || 0, ts));
+      }
     }
-  }
-  for (const ts of lastPlayed.values()) {
-    const day = byKey.get(localDateKey(new Date(ts)));
-    if (day) day.count++;
+    for (const ts of lastPlayed.values()) {
+      const day = byKey.get(localDateKey(new Date(ts)));
+      if (day) day.count++;
+    }
   }
   const total = days.reduce((n, d) => n + d.count, 0);
   const max = Math.max(1, ...days.map((d) => d.count));
   node.append(
     el("div", { class: "stats-week-head" },
-      el("span", { class: "stats-week-title" }, "近 7 天观看"),
-      el("span", { class: "stats-week-total" }, total + " 集")),
+      el("div", { class: "stats-week-head-left" },
+        iconSvg("history"),
+        el("span", { class: "stats-week-title" }, "近 7 天观看")),
+      el("span", { class: "stats-week-total" }, loading ? "—" : total + " 集")),
     el("div", { class: "stats-bars" }, ...days.map((d, i) => {
-      const label = i === 6 ? "今天" : "周" + "日一二三四五六"[d.date.getDay()];
-      const bar = el("div", { class: "stats-bar", style: d.count ? "height:" + Math.max(10, Math.round(d.count / max * 100)) + "%" : "height:4px" });
-      if (d.count) bar.textContent = String(d.count);
-      return el("div", { class: "stats-day", "aria-label": label + " " + d.count + " 集" },
-        el("div", { class: "stats-bar-wrap" }, bar),
-        el("div", { class: "stats-day-label" }, label));
+      const isToday = i === 6;
+      const label = isToday ? "今天" : "周" + "日一二三四五六"[d.date.getDay()];
+      const wrap = el("div", { class: "stats-bar-wrap" });
+      if (!loading && d.count > 0) {
+        const bar = el("div", {
+          class: "stats-bar",
+          style: "height:" + Math.max(24, Math.round(d.count / max * 100)) + "%",
+        }, String(d.count));
+        wrap.append(bar);
+      }
+      return el("div", {
+        class: "stats-day" + (isToday ? " is-today" : ""),
+        title: label + "：" + d.count + " 集",
+        "aria-label": label + " " + d.count + " 集",
+      }, wrap, el("div", { class: "stats-day-label" }, label));
     })));
 }
 const RULE_MIRROR_LABELS = { direct: "直连", ghProxy: "gh-proxy", ghfast: "ghfast", gitcode: "GitCode" };
@@ -3044,61 +3057,93 @@ function openRuleRepositorySheet(current, onSaved) {
   });
 }
 async function renderTabMy(container) {
+  const settingsBtn = button("设置", {
+    variant: "surface",
+    small: true,
+    icon: "tune",
+    cls: "my-appbar-settings",
+    onclick: () => go("/settings"),
+  });
+  settingsBtn.setAttribute("aria-label", "设置");
   const bar = appBar({
     title: "我的",
-    actions: [iconBtn("settings", { label: "设置", onclick: () => go("/settings") })],
+    cls: "is-my",
+    actions: [settingsBtn],
   });
   const page = el("div", { class: "page my" });
   container.append(bar, page);
-  // 对齐 my_space_view.dart：内容宽 ≥ 840 用宽屏布局，否则紧凑布局
-  const wide = window.innerWidth >= 960;
 
-  // ---- 观看足迹（当前设备的历史） ----
+  // ---- Band 1：个人中心概览 + 近 7 天观看 ----
   const bangumiNum = el("div", { class: "stat-num" }, "—");
   const epNum = el("div", { class: "stat-num" }, "—");
-  const statsIcon = el("span", { class: "stats-icon" });
-  statsIcon.innerHTML = ICONS.history;
-  const stats = el("div", { class: "stats-card" + (wide ? " is-wide" : "") },
-    el("div", { class: "stats-head" }, statsIcon, el("span", {}, "观看足迹")),
-    el("div", { class: "stats-row" },
-      el("div", { class: "stat" }, bangumiNum, el("div", { class: "stat-label" }, "看过番剧")),
-      el("div", { class: "stat-divider" }),
-      el("div", { class: "stat" }, epNum, el("div", { class: "stat-label" }, "观看集数"))));
+  const profileCard = el("div", { class: "my-profile-card" },
+    el("div", { class: "my-profile-head" },
+      el("span", { class: "my-profile-badge", html: ICONS.live_tv }),
+      el("div", { class: "my-profile-meta" },
+        el("div", { class: "my-profile-title" }, "个人中心"),
+        el("div", { class: "my-profile-sub" }, "观看足迹与偏好管理"))),
+    el("div", { class: "my-stats-grid" },
+      el("div", { class: "my-stat-pill" }, bangumiNum, el("div", { class: "stat-label" }, "看过番剧")),
+      el("div", { class: "my-stat-pill" }, epNum, el("div", { class: "stat-label" }, "观看集数"))));
+
   const weekChart = el("div", { class: "stats-week" });
-  stats.append(weekChart);
+  renderWeeklyActivity(weekChart, [], true);
+  const weekCard = el("div", { class: "my-week-card" }, weekChart);
+  const overview = el("div", { class: "my-overview" }, profileCard, weekCard);
 
-  // ---- 入口 tile ----
+  // ---- Band 2 & 3：Bento 入口 ----
   const historyCap = el("div", { class: "cap" }, "查看观看记录");
-  const myTile = (icon, title, cap, cls, onclick) => el("button", { class: "my-tile" + (cls ? " " + cls : ""), type: "button", onclick },
-    el("div", { class: "top" }, iconSvg(icon), iconSvg("arrow_forward")),
-    el("div", { class: "title" }, title), cap);
-  const historyTile = myTile("history", "历史记录", historyCap, "", () => go("/my/history"));
-  const rulesTile = myTile("extension", "规则管理", el("div", { class: "cap" }, "管理番剧资源规则"), "is-tertiary", () => go("/my/rules"));
-  const settingsTile = myTile("settings", "设置", el("div", { class: "cap" }, "播放、弹幕、外观与网络"), "is-settings is-wide", () => go("/settings"));
+  const myTile = (icon, title, cap, cls, onclick) => el("button", {
+    class: "my-tile sl" + (cls ? " " + cls : ""),
+    type: "button",
+    onclick,
+  },
+  el("div", { class: "top" }, iconSvg(icon), iconSvg("arrow_forward")),
+  el("div", { class: "meta" },
+    el("div", { class: "title" }, title),
+    cap));
 
-  if (wide) {
-    // 宽屏：个人中心标题 + 统计卡；大规则 tile + 历史/搜索；底部设置入口横幅
-    const heroShape = el("span", { class: "my-hero-shape" });
-    const bigTile = el("button", { class: "my-tile-big sl", type: "button", onclick: () => go("/my/rules") },
-      el("div", { class: "text" },
-        el("div", { class: "title" }, "规则管理"),
-        el("div", { class: "cap" }, "管理番剧资源规则"),
-        el("span", { class: "arrow" }, iconSvg("arrow_forward"))),
-      el("span", { class: "shape" }, iconSvg("extension")));
-    const searchTile = myTile("search", "番剧搜索", el("div", { class: "cap" }, "按名称查找番剧"), "is-tertiary", () => go("/search"));
-    const settingsBanner = el("button", { class: "my-settings-banner sl", type: "button", onclick: () => go("/settings") },
-      el("span", { class: "my-settings-icon", html: ICONS.settings }),
-      el("div", { class: "text" },
-        el("div", { class: "title" }, "设置"),
-        el("div", { class: "cap" }, "播放、弹幕、操作、外观、界面、同步、网络、存储与关于")),
-      el("span", { class: "arrow", html: ICONS.chevron_right }));
-    page.append(
-      el("div", { class: "my-hero" }, el("div", { class: "my-hero-title" }, heroShape, el("span", {}, "个人中心")), stats),
-      el("div", { class: "my-row" }, bigTile, historyTile, searchTile),
-      settingsBanner);
-  } else {
-    page.append(stats, el("div", { class: "my-tiles" }, historyTile, rulesTile, settingsTile));
-  }
+  const bigTile = el("button", { class: "my-tile-big sl", type: "button", onclick: () => go("/my/rules") },
+    el("div", { class: "text" },
+      el("div", { class: "title" }, "规则管理"),
+      el("div", { class: "cap" }, "管理番剧资源与规则仓库"),
+      el("span", { class: "arrow" }, iconSvg("arrow_forward"))),
+    el("span", { class: "shape" }, iconSvg("extension")));
+  const historyTile = myTile("history", "历史记录", historyCap, "is-secondary", () => go("/my/history"));
+  const networkTile = myTile("public", "网络设置", el("div", { class: "cap" }, "镜像、代理与加速"), "is-tertiary", () => go("/settings/network"));
+
+  const prefItems = [
+    { icon: "palette", label: "外观", path: "/settings/theme" },
+    { icon: "play_circle", label: "播放", path: "/settings/player" },
+    { icon: "subtitles", label: "弹幕", path: "/settings/danmaku" },
+    { icon: "keyboard", label: "操作", path: "/settings/keyboard" },
+  ];
+  const prefsPanel = el("div", { class: "my-prefs-panel" },
+    el("div", { class: "my-prefs-head" },
+      el("span", { class: "my-prefs-title" }, "偏好设置"),
+      el("button", { class: "my-prefs-all sl", type: "button", onclick: () => go("/settings") },
+        "全部设置", iconSvg("chevron_right"))),
+    el("div", { class: "my-prefs-grid" },
+      ...prefItems.map((it) => el("button", {
+        class: "my-pref-btn sl",
+        type: "button",
+        onclick: () => go(it.path),
+      }, iconSvg(it.icon), el("span", { class: "my-pref-label" }, it.label)))));
+
+  const syncTile = myTile("sync", "同步设置", el("div", { class: "cap" }, "Bangumi 账号同步"), "is-neutral", () => go("/settings/sync"));
+  const storageTile = myTile("storage", "存储与日志", el("div", { class: "cap" }, "本地缓存与错误日志"), "is-neutral", () => go("/settings/storage"));
+
+  // ---- Band 4：关于 ----
+  const footer = el("div", { class: "my-footer" },
+    el("button", { class: "my-footer-pill sl", type: "button", onclick: () => go("/settings/about") },
+      iconSvg("info_outline"),
+      el("span", {}, "关于 KazumiWeb")));
+
+  page.append(
+    overview,
+    el("div", { class: "my-bento-row" }, bigTile, historyTile, networkTile),
+    el("div", { class: "my-bento-row my-bento-row-2" }, prefsPanel, syncTile, storageTile),
+    footer);
 
   // 异步：观看统计（历史记录仍为服务端数据）
   try {
@@ -3113,12 +3158,12 @@ async function renderTabMy(container) {
     }
     bangumiNum.textContent = String(bangumiIds.size);
     epNum.textContent = String(episodes.size);
-    renderWeeklyActivity(weekChart, data.items || []);
+    renderWeeklyActivity(weekChart, data.items || [], false);
     if (!bangumiIds.size) historyCap.textContent = "暂无观看记录";
   } catch (_) {
     bangumiNum.textContent = "0";
     epNum.textContent = "0";
-    renderWeeklyActivity(weekChart, []);
+    renderWeeklyActivity(weekChart, [], false);
   }
 }
 
@@ -4136,12 +4181,49 @@ function runPageCleanups() {
     try { fn(); } catch (_) {}
   }
 }
+function buildSettingsSidebar(activePath) {
+  const nav = el("nav", { class: "settings-sidebar", "aria-label": "设置分类" });
+  for (const group of SETTINGS_HUB_GROUPS) {
+    const grp = el("div", { class: "settings-nav-group" },
+      el("div", { class: "settings-nav-title" }, group.title));
+    for (const it of group.items) {
+      const isActive = it.path === activePath;
+      const item = el("button", {
+        class: "settings-nav-item sl" + (isActive ? " is-active" : ""),
+        type: "button",
+        "data-settings-nav": it.path,
+        "aria-current": isActive ? "page" : null,
+        onclick: () => {
+          if (it.path === activePath) return;
+          if (it.path.startsWith("/settings/")) replaceRoute(it.path);
+          else go(it.path);
+        },
+      }, iconSvg(it.icon), el("span", { class: "settings-nav-label" }, it.title));
+      grp.append(item);
+    }
+    nav.append(grp);
+  }
+  return nav;
+}
 function settingsScaffold(title, opts) {
   opts = opts || {};
   $app.innerHTML = "";
-  renderNavRail("");
+  renderNavRail("my");
   window.scrollTo(0, 0);
-  const bar = appBar({ title, back: true, compact: !opts.large });
+  if (opts.activePath) {
+    const titleNode = el("span", { class: "settings-bar-title" },
+      el("span", { class: "settings-bar-desktop" }, "设置"),
+      el("span", { class: "settings-bar-mobile" }, title));
+    const bar = appBar({ titleNode, back: true, compact: true, cls: "is-settings-sub" });
+    const page = el("div", { class: "page settings-page" + (opts.cls ? " " + opts.cls : "") });
+    const main = el("div", { class: "settings-main" },
+      el("h2", { class: "settings-pane-title" }, title),
+      page);
+    const shell = el("div", { class: "settings-shell" }, buildSettingsSidebar(opts.activePath), main);
+    $app.append(bar, shell);
+    return page;
+  }
+  const bar = appBar({ title, back: true, cls: "is-settings-hub" });
   const page = el("div", { class: "page narrow settings-page" + (opts.cls ? " " + opts.cls : "") });
   $app.append(bar, page);
   return page;
@@ -4265,24 +4347,29 @@ const SETTINGS_HUB_GROUPS = [
 ];
 
 async function renderSettingsHub() {
-  const page = settingsScaffold("设置", { large: true, cls: "settings-hub" });
+  const page = settingsScaffold("设置", { cls: "settings-hub" });
   const banner = settingsOfflineBanner(() => renderSettingsHub());
   if (banner) page.append(banner);
   page.append(el("div", { class: "settings-hero" },
     el("span", { class: "settings-hero-icon", html: ICONS.settings }),
     el("div", { class: "settings-hero-text" },
-      el("div", { class: "title" }, "KazumiWeb 设置"),
-      el("div", { class: "desc" }, "播放、弹幕、外观与网络等设置集中在这里。服务端设置保存到服务器，本机偏好保存在当前浏览器。"))));
-  const grid = el("div", { class: "settings-hub-grid" });
-  for (const group of SETTINGS_HUB_GROUPS) {
+      el("div", { class: "title" }, "设置中心"),
+      el("div", { class: "desc" }, "服务端设置保存到服务器，本机偏好保存在当前浏览器。"))));
+
+  const groupSection = (group) => {
     const rows = group.items.map((it) => splitRow(tile({
       badge: it.icon, title: it.title, desc: it.desc, chevron: true,
       attrs: { "data-settings-path": it.path },
       onclick: () => go(it.path),
     })));
-    grid.append(el("div", { class: "settings-hub-group" }, section({ title: group.title, desc: group.desc, rows })));
-  }
-  page.append(grid);
+    return el("div", { class: "settings-hub-group" }, section({ title: group.title, desc: group.desc, rows }));
+  };
+  const [playGroup, resGroup, appGroup, otherGroup] = SETTINGS_HUB_GROUPS;
+  const cols = el("div", { class: "settings-hub-cols" },
+    el("div", { class: "settings-hub-col" }, groupSection(playGroup), groupSection(resGroup)),
+    el("div", { class: "settings-hub-col" }, groupSection(appGroup)));
+  const bottom = el("div", { class: "settings-hub-bottom" }, groupSection(otherGroup));
+  page.append(cols, bottom);
   page.append(settingsFootNote("修改即时生效；部分播放参数与按键映射在下次进入播放页时生效。"));
 }
 
@@ -4300,7 +4387,7 @@ function confirmResetPlayerPrefs(onDone) {
   });
 }
 async function renderSettingsPlayer() {
-  const page = settingsScaffold("播放设置");
+  const page = settingsScaffold("播放设置", { activePath: "/settings/player" });
   const state = { prefs: loadPlayerPrefs() };
   function render() {
     page.innerHTML = "";
@@ -4450,7 +4537,7 @@ function buildDanmakuCalibrationCard(initialOffset, onChange) {
 
 // ---------- 弹幕设置 ----------
 async function renderSettingsDanmaku() {
-  const page = settingsScaffold("弹幕设置");
+  const page = settingsScaffold("弹幕设置", { activePath: "/settings/danmaku" });
   migrateStoredDanmakuConfigIfNeeded();
   let shieldDraft = loadDanmakuConfig().shield.join("\n");
   function render() {
@@ -4583,7 +4670,7 @@ async function renderSettingsDanmaku() {
 
 // ---------- 操作设置（快捷键） ----------
 async function renderSettingsKeyboard() {
-  const page = settingsScaffold("操作设置");
+  const page = settingsScaffold("操作设置", { activePath: "/settings/keyboard" });
   let shortcuts = loadShortcuts();
   let listening = null; // { actionId, index }，index === keys.length 表示新增
   let keyHandler = null;
@@ -4735,7 +4822,7 @@ async function renderSettingsKeyboard() {
 
 // ---------- 外观设置 ----------
 async function renderSettingsTheme() {
-  const page = settingsScaffold("外观设置");
+  const page = settingsScaffold("外观设置", { activePath: "/settings/theme" });
   function render() {
     page.innerHTML = "";
     const banner = settingsOfflineBanner(() => retrySettings(() => render()));
@@ -4812,7 +4899,7 @@ async function renderSettingsTheme() {
 
 // ---------- 界面设置 ----------
 async function renderSettingsInterface() {
-  const page = settingsScaffold("界面设置");
+  const page = settingsScaffold("界面设置", { activePath: "/settings/interface" });
   function render() {
     page.innerHTML = "";
     const banner = settingsOfflineBanner(() => retrySettings(() => render()));
@@ -4870,7 +4957,7 @@ async function renderSettingsInterface() {
 
 // ---------- 同步设置 ----------
 async function renderSettingsSync() {
-  const page = settingsScaffold("同步设置");
+  const page = settingsScaffold("同步设置", { activePath: "/settings/sync" });
   function render() {
     page.innerHTML = "";
     const banner = settingsOfflineBanner(() => retrySettings(() => render()));
@@ -4983,7 +5070,7 @@ function openProxyUrlSheet(current, onSaved) {
   });
 }
 async function renderSettingsNetwork() {
-  const page = settingsScaffold("网络设置");
+  const page = settingsScaffold("网络设置", { activePath: "/settings/network" });
   function render() {
     page.innerHTML = "";
     const banner = settingsOfflineBanner(() => retrySettings(() => render()));
@@ -5025,7 +5112,7 @@ async function renderSettingsNetwork() {
 
 // ---------- 存储与日志 ----------
 async function renderSettingsStorage() {
-  const page = settingsScaffold("存储与日志");
+  const page = settingsScaffold("存储与日志", { activePath: "/settings/storage" });
   let logs = null;
   let logsError = "";
   let logsLoading = false;
@@ -5139,7 +5226,7 @@ async function renderSettingsStorage() {
 
 // ---------- 关于 ----------
 async function renderSettingsAbout() {
-  const page = settingsScaffold("关于");
+  const page = settingsScaffold("关于", { activePath: "/settings/about" });
   let info = null;
   let aboutFailed = false;
   const content = el("div", {});

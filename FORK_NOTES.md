@@ -222,6 +222,18 @@
 - **版本**：`pubspec.yaml` 与 `appVersion` 升至 `0.3.10`；`web/` 无改动（沿用 0.3.9 前端）。
 - 部署验证详见 `deploy/kazumiweb/README.md` 的「0.3.10 部署验证」与 `deploy/kazumiweb/DEPLOY_0.3.10.md`；脚本 `deploy/kazumiweb/{deploy-0.3.10.sh,verify-0.3.10.py,smoke-0.3.10.mjs,fixture-dynamic-dom-0.3.10.sh}`。
 
+### 16. 「我的」页与设置中心前端布局重做（2027-01-02，仅 `web/`）
+
+- **「我的」页**（`#/home?tab=my`）：改为纯 CSS 响应式的 Bento 布局（移除 `window.innerWidth >= 960` 的静态 JS 分支与空色块 hero）：
+  - 顶栏标题与内容区宽度对齐，右侧改为 tonal 药丸「设置」按钮（保留 `aria-label="设置"`）。
+  - 第一行：左侧个人中心概览卡（`cookie9` 图标 + 标题 + 两个等宽统计胶囊）与右侧「近 7 天观看」柱状图卡（完整跑道轨道、当日高亮、0 集日不再渲染 4px 细线，初始占位防抖）。
+  - 第二、三行：规则管理主卡（统一圆角，去掉不对称 64px 右上角）、历史记录 / 网络设置、偏好设置快捷入口（外观/播放/弹幕/操作 + 全部设置）与同步设置 / 存储与日志；底部居中「关于 KazumiWeb」胶囊。修复原设置横幅右侧箭头 SVG 尺寸塌陷。
+- **设置中心与 9 个子页**（`#/settings`、`#/settings/*`）：
+  - 移除超大 `is-large` 顶栏与高亮绿 hero，改为克制的 `surface-container-low` 概览卡与均衡分组布局（左列 `播放` + `资源`，右列 `应用`，底部 `其他` 宽屏双列）。
+  - 桌面端（`>= 980px`）子页改为双栏 master-detail：左侧吸顶分类侧栏（`data-settings-nav`，与 hub 页 `data-settings-path` 区分；切换 `/settings/*` 走 `replaceRoute` 保持返回直达 `/settings`），右侧独立 `.settings-pane-title` 置于 `page` 容器外避免重绘擦除。
+  - 修复 `settingsScaffold` 清空侧边导航选中态的问题（保持 `我的` 高亮）；关于页 hero 同步降噪。
+- **仅前端改动**：无版本号变更、无需重建 Docker 镜像，直接同步 `web/` 到服务器 `/opt/kazumiweb/web` 即可生效。
+
 ## 部署
 
 目标：`huhawei-sg` 的 `/opt/kazumiweb`，通过 Cloudflare Tunnel 暴露为 `https://kazumi.818999.xyz`。部署文件在服务器 `/opt/kazumiweb/`（`docker-compose.yml` + `.env` + `data/`），不在本仓库。
